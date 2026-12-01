@@ -44,6 +44,16 @@ public struct DiagnosticsBuilder: Sendable {
             timeZone: timeZone
         )
         let daySummaries = Self.daySummaries(inputs: inputs, timeZone: timeZone)
+        // The fetch includes a lead-in day, so the first local day that
+        // starts before the window still has its doses.
+        let analysisDays = max(1, Int(ceil(inputs.analysisEnd.timeIntervalSince(inputs.analysisStart) / 86_400)))
+        let dailyInsulin = DailyInsulinCalculator.report(
+            doses: inputs.doses,
+            profileHistory: inputs.profileHistory,
+            profile: profile,
+            days: analysisDays,
+            endingAt: inputs.analysisEnd
+        )
 
         return RunDiagnostics(
             glucoseCount: inputs.glucose.count,
@@ -55,7 +65,8 @@ public struct DiagnosticsBuilder: Sendable {
             hourlyDeviation: hourly,
             meanAbsDeviationBefore: meanAbsolute(before),
             meanAbsDeviationAfter: meanAbsolute(after),
-            hourlyGlucose: hourlyGlucose
+            hourlyGlucose: hourlyGlucose,
+            dailyInsulin: dailyInsulin
         )
     }
 

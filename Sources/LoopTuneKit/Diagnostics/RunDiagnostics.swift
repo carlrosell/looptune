@@ -106,6 +106,9 @@ public struct RunDiagnostics: Codable, Sendable, Equatable {
     public var hourlyDeviation: [HourDeviation]
     /// Actual CGM values grouped by local clock hour.
     public var hourlyGlucose: [HourlyValueDistribution]?
+    /// Insulin delivered per local day across the run's window. Absent from
+    /// runs saved before it was added.
+    public var dailyInsulin: DailyInsulinReport?
 
     /// Mean absolute deviation across the window (mg/dL) — the headline quality
     /// number. Lower is a closer fit to this same historical replay; it is an
@@ -131,7 +134,8 @@ public struct RunDiagnostics: Codable, Sendable, Equatable {
         hourlyDeviation: [HourDeviation],
         meanAbsDeviationBefore: Double,
         meanAbsDeviationAfter: Double,
-        hourlyGlucose: [HourlyValueDistribution]? = nil
+        hourlyGlucose: [HourlyValueDistribution]? = nil,
+        dailyInsulin: DailyInsulinReport? = nil
     ) {
         self.glucoseCount = glucoseCount
         self.doseCount = doseCount
@@ -143,5 +147,6 @@ public struct RunDiagnostics: Codable, Sendable, Equatable {
         self.meanAbsDeviationBefore = meanAbsDeviationBefore
         self.meanAbsDeviationAfter = meanAbsDeviationAfter
         self.hourlyGlucose = hourlyGlucose
+        self.dailyInsulin = dailyInsulin
     }
 }
