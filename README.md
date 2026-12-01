@@ -49,11 +49,19 @@ analyzed. Per-hour **"days missing"** counts show how much real data sits
 behind each basal hour. Profile changes take effect at their exact timestamps,
 and periods where an override changes insulin needs are excluded and reported.
 ISF and carb ratio are tuned independently for every time block already
-configured in Loop. When Loop has one all-day ISF, LoopTune suggests four
-six-hour ISF blocks instead. Blocks without usable evidence stay unchanged. An
-analysis requires at least 12 usable five-minute samples. Within that analysis,
-each ISF block needs 10 usable ISF samples. A carb-ratio block needs at least one
-eligible logged meal and has no separate five-minute-sample threshold.
+configured in Loop. When Loop has one all-day value for either setting,
+LoopTune suggests the same time blocks for both, set with **Blocks** in the
+person's settings (CLI: `--blocks meals|six-hours|6,10,14`) as any number of start
+hours. The default is meal blocks 06–10, 10–14 and 14–06. A block that crosses
+midnight is entered in Loop at 00:00 and at its own start, with one value.
+Blocks without usable evidence stay unchanged. An analysis requires at least 12 usable five-minute samples.
+Within that analysis, each ISF block needs 10 usable ISF samples. A carb-ratio
+block needs at least one complete meal period: from a logged meal until its
+carbs are gone and most of the insulin has acted. As in oref0, the carb ratio
+compares the carbs with all insulin given in that period plus any correction
+still needed at the end, so insulin Loop adds while glucose stays high after a
+meal counts toward it. The app can also show each setting changed on its own
+(basal only, ISF only, or carb ratio only) next to the all-settings report.
 
 ## Validation status
 
@@ -95,7 +103,11 @@ are owner-only (`0700`), and their health-data JSON files are `0600`.
 swift run LoopTuneApp
 ```
 
-Enter your Nightscout URL, choose a window and insulin type, and click Analyze.
+The app starts in **People** (⇧⌘P): one entry per person, each with their
+Nightscout site, access token (kept in the Keychain), history length, insulin
+type and time blocks. **New Person** (⌘N) or **⋯ ▸ Edit** opens the settings
+sheet; **Open** gives that person their own window with only their analyses,
+and the app reopens the last person on launch. Click Analyze there.
 The results view shows an hourly CGM percentile profile, time-of-day ISF and
 carb-ratio tables, a pump-vs-tuned basal chart, per-hour data coverage, and the
 full basal table with days-missing confidence. The window toolbar has an
@@ -106,7 +118,7 @@ remembered.
 
 ## Development
 
-- `swift build` / `swift test` (166 tests across 31 suites)
+- `swift build` / `swift test` (167 tests across 31 suites)
 - `scripts/dev.sh` — watch mode: rebuilds and relaunches the app on every
   save (the app restores its state on launch, so a relaunch is nearly free);
   pass `release` for an optimized build

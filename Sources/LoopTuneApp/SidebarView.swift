@@ -1,29 +1,17 @@
 import SwiftUI
 import LoopTuneKit
 
-/// Sidebar: the connection/analysis form plus the persisted run history. The
-/// list's selection binds to the shown run.
+/// Sidebar: who this window is for, the Analyze button, and their persisted
+/// run history. The list's selection binds to the shown run.
 struct SidebarView: View {
     @Bindable var model: TuningViewModel
+    let editPerson: () -> Void
 
     var body: some View {
         List(selection: $model.selectedRunID) {
-            Section("Nightscout") {
-                TextField("Site URL", text: $model.urlString, prompt: Text("your-site.example.com"))
-                    .textFieldStyle(.roundedBorder)
-                    .autocorrectionDisabled()
-                SecureField("Access token", text: $model.token, prompt: Text("Token (optional)"))
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            Section("Analysis") {
-                Stepper(value: $model.days, in: 1...30) {
-                    LabeledContent("History", value: "\(model.days) day\(model.days == 1 ? "" : "s")")
-                }
-                Picker("Insulin", selection: $model.insulinType) {
-                    ForEach(InsulinType.allCases, id: \.self) { type in
-                        Text(type.rawValue.capitalized).tag(type)
-                    }
+            if let person = model.person {
+                Section {
+                    PersonHeader(person: person, edit: editPerson)
                 }
             }
 
@@ -101,5 +89,41 @@ struct RunRow: View {
                 .monospacedDigit()
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// The person this window analyzes, with their settings in one line.
+private struct PersonHeader: View {
+    let person: Person
+    let edit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                PersonAvatar(person: person, size: 34)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(person.displayName)
+                        .font(.headline)
+                    if person.siteHost != person.displayName {
+                        Text(person.siteHost ?? person.siteURL)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button(action: edit) {
+                    Image(systemName: "slider.horizontal.3")
+                }
+                .buttonStyle(.borderless)
+                .help("Edit settings for \(person.displayName)")
+            }
+            Text(person.analysisSummary)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 4)
     }
 }

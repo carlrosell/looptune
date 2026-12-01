@@ -1,9 +1,9 @@
 import Foundation
 import Security
 
-/// Persists the connection form between launches: the Nightscout access token
-/// goes in the login Keychain (a generic-password item keyed by site host);
-/// non-secret preferences (URL, days, insulin type) go in UserDefaults.
+/// Stores Nightscout access tokens in the login Keychain (a generic-password
+/// item keyed by site host). The UserDefaults values are the settings from
+/// before people existed, read once to create the first person.
 struct CredentialStore {
     static let service = "com.looptune.nightscout-token"
 
@@ -19,6 +19,7 @@ struct CredentialStore {
         static let url = "nightscoutURL"
         static let days = "analysisDays"
         static let insulinType = "insulinType"
+        static let scheduleBlocks = "scheduleBlocks"
     }
 
     var urlString: String? {
@@ -34,6 +35,11 @@ struct CredentialStore {
     var insulinTypeRaw: String? {
         get { defaults.string(forKey: Key.insulinType) }
         nonmutating set { defaults.set(newValue, forKey: Key.insulinType) }
+    }
+
+    var scheduleBlocksRaw: String? {
+        get { defaults.string(forKey: Key.scheduleBlocks) }
+        nonmutating set { defaults.set(newValue, forKey: Key.scheduleBlocks) }
     }
 
     // MARK: - Keychain (token)

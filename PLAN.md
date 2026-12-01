@@ -161,7 +161,10 @@ datum, from LoopAlgorithm, the equivalents of the oref0 quantities:
 Per 5-min datum, in priority order (oref0 §1.5, `03-oref0-autotune.md`):
 
 1. **CSF (meal)**: LoopAlgorithm COB > 0, or still absorbing (IOB > basal/2 and
-   deviation > 0), or recent carb entry active. Tag `mealAbsorption` start/end.
+   deviation > 0), or inside a meal period (COB > 0 until COB = 0 and
+   IOB < basal/2, the carb ratio's period). Loop's dynamic absorption
+   "finishes" carbs early, so without the meal period a slow meal's continued
+   rise would fall into UAM and then basal (`mealPeriodIsMeal`, default on).
 2. **UAM**: `iob > 2×basal || deviation > 6`. Since **Loop has no UAM**, default
    policy is `categorizeUAMAsBasal = true` (nighttune's default is also true) —
    but we keep the reassignment logic (lowest-50% deviation retention) available
@@ -188,15 +191,20 @@ deviations when BG < 80 (post-hypo rebound guard).
   `[pumpISF/autotuneMax, pumpISF/autotuneMin]`. LoopTune preserves the pump's
   existing time boundaries and does not invent new schedule blocks. A flat
   profile retains exact single-value oref0 parity.
-- **Carb Ratio (per configured Loop block):** LoopTune's replay has already
-  subtracted the modeled carb effect, so meal deviations are residuals rather
-  than raw carb impact. Absorption residuals stay with the most recent logged
-  meal's time block even when absorption crosses a CR boundary. Within a block
-  it computes the meal-weighted form of
-  `CSF_true = replayISF/currentCR + ΣmealResidual/ΣloggedCarbs`, then
-  `fullNewCR = tunedISF/CSF_true`, applies the pump-relative 0.7×–1.2× cap,
-  and moves 20% toward that value. **Absolute CR bounds use Loop guardrails
-  (4–28 recommended, 2–150 absolute), not oref0's 3–150.**
+- **Carb Ratio (per configured Loop block):** oref0's meal-period method
+  (`categorize.js` CR periods, `autotune/index.js` totalCR). A period runs from
+  the first sample with COB > 0 until COB = 0 and net IOB < basal/2; stacked
+  meals share it; periods under an hour, cut by a CGM gap, or still open at
+  the segment end are dropped. Per period, needed insulin =
+  `IOB at start + net insulin delivered (boluses, temps vs schedule) +
+  (end BG − start BG) / replay ISF`; periods with needed ≤ 0 are dropped.
+  A block's `fullNewCR = Σcarbs / Σneeded` over periods whose first meal was
+  entered in it, capped 0.7×–1.2× pump, then a 20% step. This counts the
+  insulin Loop adds when glucose stays high after a meal, and does not depend
+  on the tuned ISF. (It replaced a CSF-residual method: Loop's dynamic
+  absorption fits the early meal rise exactly, so residuals were biased low
+  and the late rise landed in basal.) **Absolute CR bounds use Loop
+  guardrails (4–28 recommended, 2–150 absolute), not oref0's 3–150.**
 
 ### 3.4 Day chaining & weighting
 
@@ -415,8 +423,9 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
   nighttune defaults `uam_as_basal = true`. Likely keep as an advanced toggle.
 - **OQ-4 (settled).** Tune existing Loop ISF and carb-ratio schedule blocks
   independently. Preserve existing boundaries and leave sparse blocks unchanged.
-  When Loop has one all-day ISF, suggest conservative six-hour blocks; keep flat
-  carb-ratio profiles on the fixture-pinned single-value path.
+  When Loop has one all-day value, suggest the same blocks for both settings,
+  set per analysis as any list of start hours (default meal blocks 06–10,
+  10–14 and 14–06).
 - **OQ-5 (settled for v1).** Exclude intervals whose override changes insulin
   needs from basal/ISF/CR attribution and report the excluded sample count.
 - **OQ-6.** Write-back to Nightscout as a new profile (nighttune has it). Out of
@@ -425,6 +434,11 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
 ---
 
 ## 8. Status log (append-only)
+
+- **2026-08-25:** Flat carb-ratio profiles now receive the same four six-hour
+  suggestions as flat ISF profiles. Each carb-ratio block needs at least one
+  eligible logged meal; empty blocks remain unchanged and are marked as having
+  no data.
 
 - **2026-08-25:** Flat ISF profiles now receive time-of-day suggestions at
   00:00, 06:00, 12:00, and 18:00. Each proposed block keeps the existing
@@ -551,3 +565,16 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
   indefinite-override resolution), and `GlucoseIngest` (filter/sort/dedupe). 53
   tests green. Profile-history alignment and basal-gap filling deferred to the
   Phase 4 window builder where they're actually consumed.
+- **2026-12-01:** Flat carb-ratio profiles now receive meal blocks 06–10,
+  10–14 and 14–06 instead of six-hour blocks. The 14–06 block spans midnight,
+  so its 00:00 and 14:00 entries share evidence and one value.
+- **2026-12-01:** The suggested blocks are now one setting for both ISF and
+  carb ratio (app sidebar **Blocks**, CLI `--blocks`), defaulting to meal
+  blocks. ISF evidence for 00:00 and 14:00 is pooled the same way.
+- **2026-12-01:** Blocks are now any list of start hours (`ScheduleBlocks`),
+  edited in the sidebar with presets (meals, every 4/6/8 hours, whole day) or
+  passed to the CLI as `--blocks 6,10,14`.
+- **2026-12-01:** The app starts in a People window. Each person holds a
+  Nightscout site and analysis settings and opens in their own window with
+  only their runs (`SavedRun.personID`; older runs belong to the first person
+  with the same site). The old single-site settings become the first person.

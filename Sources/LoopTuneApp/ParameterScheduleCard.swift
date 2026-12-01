@@ -1,8 +1,8 @@
 import SwiftUI
 import LoopTuneKit
 
-/// A time-of-day ISF or carb-ratio schedule using the blocks already present in
-/// Loop. Users can transcribe each recommendation without losing its start time.
+/// A time-of-day ISF or carb-ratio schedule. Existing Loop boundaries are kept;
+/// an all-day value receives the block layout chosen for the analysis.
 struct ParameterScheduleCard: View {
     let title: String
     let entries: [ParameterScheduleRecommendation]
@@ -13,7 +13,7 @@ struct ParameterScheduleCard: View {
     var body: some View {
         TableCard(
             title: title,
-            subtitle: "Uses your Loop time blocks, or six-hour blocks when Loop has one all-day value. Blocks without enough data stay unchanged."
+            subtitle: "Uses your Loop time blocks, or the Blocks in this person's settings when Loop has one all-day value. A block that crosses midnight is entered at 00:00 and at its own start, with the same value. Blocks without enough data stay unchanged."
         ) {
             Table(entries, selection: $selection) {
                 TableColumn("Time") { entry in
