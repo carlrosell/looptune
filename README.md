@@ -105,14 +105,16 @@ swift run LoopTuneApp
 
 The app starts in **People** (⇧⌘P): one entry per person, each with their
 Nightscout site, access token (kept in the Keychain), history length, insulin
-type and time blocks. **New Person** (⌘N) or **⋯ ▸ Edit** opens the settings
+type, time blocks, glucose unit (mmol/L or mg/dL) and in-range limits (for
+example 4.0–8.0 mmol/L; they set the daily in-range % and the chart lines, not
+the suggestions). **New Person** (⌘N) or **⋯ ▸ Edit** opens the settings
 sheet; **Open** gives that person their own window with only their analyses,
 and the app reopens the last person on launch. Click Analyze there.
 The results view shows an hourly CGM percentile profile, time-of-day ISF and
 carb-ratio tables, a pump-vs-tuned basal chart, per-hour data coverage, and the
-full basal table with days-missing confidence. The window toolbar has an
-app-wide mg/dL ↔ mmol/L preference that defaults to your site's unit until you
-change it. Your access token is stored per host and port in the login Keychain;
+full basal table with days-missing confidence. Every glucose value in a
+person's window uses the unit from their settings, which defaults to the usual
+unit for this Mac's region. Your access token is stored per host and port in the login Keychain;
 paths, fragments, and pasted query tokens are stripped before the URL is
 remembered.
 

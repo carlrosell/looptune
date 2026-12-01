@@ -14,19 +14,24 @@ public struct TuningConfiguration: Sendable {
     public var scope: TuningScope
     /// Time blocks suggested when Loop has one all-day ISF or carb ratio.
     public var scheduleBlocks: ScheduleBlocks
+    /// In-range limits (mg/dL) for the reported time in range. Tuning does
+    /// not use them.
+    public var inRange: ClosedRange<Double>
 
     public init(
         days: Int = 7,
         insulinType: InsulinType = .novolog,
         categorizeUAMAsBasal: Bool = true,
         scope: TuningScope = .all,
-        scheduleBlocks: ScheduleBlocks = .meals
+        scheduleBlocks: ScheduleBlocks = .meals,
+        inRange: ClosedRange<Double> = RunDiagnostics.defaultInRange
     ) {
         self.days = min(30, max(1, days))
         self.insulinType = insulinType
         self.categorizeUAMAsBasal = categorizeUAMAsBasal
         self.scope = scope
         self.scheduleBlocks = scheduleBlocks
+        self.inRange = inRange
     }
 }
 
@@ -292,7 +297,8 @@ public struct TuningPipeline: Sendable {
         let recommendation = try run(inputs: configuredInputs, configuration: configuration)
         let diagnostics = try await DiagnosticsBuilder().build(
             inputs: configuredInputs,
-            recommendation: recommendation
+            recommendation: recommendation,
+            inRange: configuration.inRange
         )
         return (recommendation, diagnostics, client.baseURL.host ?? "unknown")
     }
@@ -316,7 +322,8 @@ public struct TuningPipeline: Sendable {
                     let recommendation = try run(inputs: configuredInputs, configuration: scoped)
                     let diagnostics = try await DiagnosticsBuilder().build(
                         inputs: configuredInputs,
-                        recommendation: recommendation
+                        recommendation: recommendation,
+                        inRange: configuration.inRange
                     )
                     return ScopedRunReport(scope: scope, recommendation: recommendation, diagnostics: diagnostics)
                 }

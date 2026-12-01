@@ -119,10 +119,14 @@ private struct PersonHeader: View {
                 .buttonStyle(.borderless)
                 .help("Edit settings for \(person.displayName)")
             }
-            Text(person.analysisSummary)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(person.analysisSummary)
+                    .lineLimit(2)
+                Text(person.inRangeSummary)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 4)
     }

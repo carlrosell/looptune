@@ -83,6 +83,20 @@ struct PeopleStoreTests {
         #expect(runStore.loadAll().map(\.id).sorted() == [legacy.id, otherSite.id].sorted())
     }
 
+    @Test("people saved before in-range limits get the standard range")
+    func decodesWithoutRange() throws {
+        let json = #"[{"id":"A","name":"Test","siteURL":"https://x.invalid","days":14,"insulinTypeRaw":"fiasp","scheduleBlocksRaw":"6,10,14","createdAt":0}]"#
+        let person = try #require(try JSONDecoder().decode([Person].self, from: Data(json.utf8)).first)
+        #expect(person.inRange == RunDiagnostics.defaultInRange)
+        #expect(person.glucoseUnitRaw == nil)
+
+        var tight = person
+        tight.inRange = 72...144
+        #expect(tight.inRange == 72...144)
+        tight.inRangeLowMgdl = 200
+        #expect(tight.inRange == RunDiagnostics.defaultInRange)
+    }
+
     @Test("people survive a relaunch")
     func persists() throws {
         let directory = FileManager.default.temporaryDirectory
@@ -91,6 +105,7 @@ struct PeopleStoreTests {
         let store = PeopleStore(directory: directory, defaults: defaults)
         var person = Person(name: "Test", siteURL: "https://\(host)", days: 10, scheduleBlocks: .sixHours)
         person.insulinType = .lyumjev
+        person.glucoseUnit = .millimolesPerLiter
         store.save(person, token: "")
 
         let reloaded = PeopleStore(directory: directory, defaults: defaults)

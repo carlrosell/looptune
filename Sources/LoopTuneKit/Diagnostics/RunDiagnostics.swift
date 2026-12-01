@@ -6,7 +6,8 @@ public struct DaySummary: Codable, Sendable, Equatable, Identifiable {
     public var date: String            // yyyy-MM-dd (profile-local)
     public var glucoseCount: Int
     public var meanGlucose: Double     // mg/dL
-    public var timeInRangePercent: Double  // 70–180 mg/dL
+    /// Share of CGM readings inside the run's `inRange`.
+    public var timeInRangePercent: Double
     public var bolusCount: Int
     public var automaticBolusCount: Int
     public var totalBolusInsulin: Double
@@ -109,6 +110,19 @@ public struct RunDiagnostics: Codable, Sendable, Equatable {
     /// Insulin delivered per local day across the run's window. Absent from
     /// runs saved before it was added.
     public var dailyInsulin: DailyInsulinReport?
+    /// The in-range limits used for `timeInRangePercent` (mg/dL). Absent from
+    /// runs saved before they were configurable, which used 70–180.
+    public var inRangeLow: Double?
+    public var inRangeHigh: Double?
+
+    /// The international consensus range, 70–180 mg/dL (3.9–10.0 mmol/L).
+    public static let defaultInRange: ClosedRange<Double> = 70...180
+
+    /// The in-range limits this run used (mg/dL).
+    public var inRange: ClosedRange<Double> {
+        guard let low = inRangeLow, let high = inRangeHigh, low < high else { return Self.defaultInRange }
+        return low...high
+    }
 
     /// Mean absolute deviation across the window (mg/dL) — the headline quality
     /// number. Lower is a closer fit to this same historical replay; it is an
@@ -135,7 +149,8 @@ public struct RunDiagnostics: Codable, Sendable, Equatable {
         meanAbsDeviationBefore: Double,
         meanAbsDeviationAfter: Double,
         hourlyGlucose: [HourlyValueDistribution]? = nil,
-        dailyInsulin: DailyInsulinReport? = nil
+        dailyInsulin: DailyInsulinReport? = nil,
+        inRange: ClosedRange<Double>? = nil
     ) {
         self.glucoseCount = glucoseCount
         self.doseCount = doseCount
@@ -148,5 +163,7 @@ public struct RunDiagnostics: Codable, Sendable, Equatable {
         self.meanAbsDeviationAfter = meanAbsDeviationAfter
         self.hourlyGlucose = hourlyGlucose
         self.dailyInsulin = dailyInsulin
+        self.inRangeLow = inRange?.lowerBound
+        self.inRangeHigh = inRange?.upperBound
     }
 }

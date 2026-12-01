@@ -578,3 +578,7 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
   Nightscout site and analysis settings and opens in their own window with
   only their runs (`SavedRun.personID`; older runs belong to the first person
   with the same site). The old single-site settings become the first person.
+- **2026-12-01:** In-range limits are a person setting (default 70–180 mg/dL),
+  passed as `TuningConfiguration.inRange` and stored with each run's
+  diagnostics for the daily time in range and the hourly chart's reference
+  lines. Tuning does not use them.

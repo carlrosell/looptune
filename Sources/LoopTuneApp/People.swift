@@ -13,6 +13,13 @@ struct Person: Codable, Identifiable, Hashable, Sendable {
     var insulinTypeRaw: String
     var scheduleBlocksRaw: String
     var createdAt: Date
+    /// In-range limits (mg/dL). Absent for people saved before they were
+    /// configurable, who get the 70–180 standard.
+    var inRangeLowMgdl: Double?
+    var inRangeHighMgdl: Double?
+    /// How glucose is shown in this person's window. Absent until chosen,
+    /// which follows the old app-wide choice or this Mac's region.
+    var glucoseUnitRaw: String?
 
     init(
         id: String = UUID().uuidString,
@@ -42,6 +49,23 @@ struct Person: Codable, Identifiable, Hashable, Sendable {
         set { scheduleBlocksRaw = newValue.description }
     }
 
+    var glucoseUnit: GlucoseUnit {
+        get { glucoseUnitRaw.flatMap(GlucoseUnit.init(rawValue:)) ?? .preferred }
+        set { glucoseUnitRaw = newValue.rawValue }
+    }
+
+    var inRangeLow: Double { inRangeLowMgdl ?? RunDiagnostics.defaultInRange.lowerBound }
+    var inRangeHigh: Double { inRangeHighMgdl ?? RunDiagnostics.defaultInRange.upperBound }
+
+    /// The in-range limits (mg/dL), or the standard when they are invalid.
+    var inRange: ClosedRange<Double> {
+        get { inRangeLow < inRangeHigh ? inRangeLow...inRangeHigh : RunDiagnostics.defaultInRange }
+        set {
+            inRangeLowMgdl = newValue.lowerBound
+            inRangeHighMgdl = newValue.upperBound
+        }
+    }
+
     /// The host as saved runs record it (lowercased, no port).
     var siteHost: String? {
         var string = siteURL
@@ -66,6 +90,11 @@ struct Person: Codable, Identifiable, Hashable, Sendable {
     /// "14 days · Fiasp · 06–10 · 10–14 · 14–06"
     var analysisSummary: String {
         "\(days) day\(days == 1 ? "" : "s") · \(insulinType.rawValue.capitalized) · \(scheduleBlocks.rangesSummary)"
+    }
+
+    /// "In range 4.0–8.0 mmol/L"
+    var inRangeSummary: String {
+        "In range \(glucoseUnit.formatRange(inRange)) \(glucoseUnit.shortLabel)"
     }
 }
 
@@ -225,5 +254,38 @@ extension ScheduleBlocks {
             let end = hours[(index + 1) % hours.count]
             return String(format: "%02d–%02d", hours[index], end)
         }.joined(separator: " · ")
+    }
+}
+
+extension GlucoseUnit {
+    /// The old app-wide display unit when one was chosen, otherwise the
+    /// usual unit where this Mac is set up. Default for people without one.
+    static var preferred: GlucoseUnit {
+        if let stored = UserDefaults.standard.string(forKey: "displayGlucoseUnit"),
+           let unit = GlucoseUnit(rawValue: stored) {
+            return unit
+        }
+        return regionDefault
+    }
+
+    /// Countries that report glucose in mmol/L; elsewhere mg/dL.
+    static var regionDefault: GlucoseUnit {
+        let mmolRegions: Set<String> = [
+            "SE", "NO", "DK", "FI", "IS", "GB", "IE", "NL", "CH", "CZ", "SK", "HU", "PL", "EE", "LV", "LT",
+            "RU", "UA", "CA", "AU", "NZ", "ZA", "CN", "HK", "SG", "MY",
+        ]
+        let region = Locale.current.region?.identifier ?? ""
+        return mmolRegions.contains(region) ? .millimolesPerLiter : .milligramsPerDeciliter
+    }
+
+    /// A mg/dL value in this unit, with the usual precision.
+    func format(_ milligramsPerDeciliter: Double) -> String {
+        let value = fromMilligramsPerDeciliter(milligramsPerDeciliter)
+        return String(format: self == .millimolesPerLiter ? "%.1f" : "%.0f", value)
+    }
+
+    /// "4.0–8.0" for a mg/dL range.
+    func formatRange(_ range: ClosedRange<Double>) -> String {
+        "\(format(range.lowerBound))–\(format(range.upperBound))"
     }
 }

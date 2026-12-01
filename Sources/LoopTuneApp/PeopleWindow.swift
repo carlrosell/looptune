@@ -211,7 +211,8 @@ private struct PersonRow: View {
     /// The site is left out when it already is the name.
     private var siteAndSummary: String {
         let site = person.siteHost ?? person.siteURL
-        return site == person.displayName ? person.analysisSummary : "\(site)  ·  \(person.analysisSummary)"
+        let summary = "\(person.analysisSummary) · \(person.inRangeSummary)"
+        return site == person.displayName ? summary : "\(site)  ·  \(summary)"
     }
 }
 

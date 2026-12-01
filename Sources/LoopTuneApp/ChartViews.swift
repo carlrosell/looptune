@@ -81,7 +81,8 @@ struct HourlyGlucoseOutcomeView: View {
             HourlyGlucoseChartView(
                 distributions: glucose,
                 days: diagnostics.daySummaries.count,
-                displayUnit: displayUnit
+                displayUnit: displayUnit,
+                inRange: diagnostics.inRange
             )
         } else {
             Label {
@@ -151,6 +152,8 @@ struct HourlyGlucoseChartView: View {
     let distributions: [HourlyValueDistribution]
     let days: Int
     let displayUnit: GlucoseUnit
+    /// The analysis's in-range limits (mg/dL), drawn as reference lines.
+    var inRange: ClosedRange<Double> = RunDiagnostics.defaultInRange
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedHour: Int?
 
@@ -173,11 +176,11 @@ struct HourlyGlucoseChartView: View {
     }
 
     private var referenceLow: Double {
-        displayUnit.fromMilligramsPerDeciliter(70)
+        displayUnit.fromMilligramsPerDeciliter(inRange.lowerBound)
     }
 
     private var referenceHigh: Double {
-        displayUnit.fromMilligramsPerDeciliter(180)
+        displayUnit.fromMilligramsPerDeciliter(inRange.upperBound)
     }
 
     private var yDomain: ClosedRange<Double> {
@@ -302,7 +305,7 @@ struct HourlyGlucoseChartView: View {
             }
             .chartYAxisLabel(displayUnit.shortLabel, position: .trailing)
             .frame(height: 240)
-            Text("Reference lines: \(glucoseValue(referenceLow)) low · \(glucoseValue(referenceHigh)) high. These are the app's \(glucoseRange(referenceLow, referenceHigh)) \(displayUnit.shortLabel) reporting range, not a personalized target.")
+            Text("Reference lines: the in-range limits for this analysis, \(glucoseValue(referenceLow)) low · \(glucoseValue(referenceHigh)) high. Set them in the person's settings; they do not change the suggestions.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

@@ -56,7 +56,8 @@ final class TuningViewModel {
         let config = TuningConfiguration(
             days: person.days,
             insulinType: person.insulinType,
-            scheduleBlocks: person.scheduleBlocks
+            scheduleBlocks: person.scheduleBlocks,
+            inRange: person.inRange
         )
         let now = Date()
         let personID = personID
