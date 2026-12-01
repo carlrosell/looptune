@@ -268,10 +268,10 @@ struct DiagnosticsView: View {
                 }
                 .width(min: 48, ideal: 56)
 
-                TableColumn("In range") { day in
+                TableColumn("In range \(displayUnit.formatRange(diagnostics.inRange))") { day in
                     Text(String(format: "%.0f%%", day.timeInRangePercent)).numericCell()
                 }
-                .width(min: 64, ideal: 72)
+                .width(min: 96, ideal: 110)
 
                 TableColumn("Boluses") { day in
                     Text("\(day.bolusCount)").foregroundStyle(.secondary).numericCell()

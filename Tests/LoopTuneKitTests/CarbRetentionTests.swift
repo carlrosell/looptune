@@ -221,7 +221,6 @@ struct CarbRetentionTests {
             return try LoopTuner().tune(
                 deviations: deviations,
                 carbs: [],
-                attributionCarbs: carbs,
                 currentProfile: inputs.profile,
                 pumpProfile: inputs.profile,
                 analysisStart: Scenario.segmentStart,

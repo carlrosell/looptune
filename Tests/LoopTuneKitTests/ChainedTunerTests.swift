@@ -40,6 +40,41 @@ struct ChainedTunerTests {
         }
     }
 
+    @Test("a scoped run changes only its setting and keeps the rest at the pump values")
+    func scopedRunHoldsOtherSettings() throws {
+        // Upward drift with no insulin moves basal in an all-settings run.
+        let count = 3 * 288
+        let glucose = (0..<count).map { i in
+            GlucoseSample(date: base.addingTimeInterval(Double(i) * 300), milligramsPerDeciliter: 110 + Double(i % 24))
+        }
+        let inputs = TuningInputs(
+            profile: try profile(),
+            glucose: glucose, doses: [], carbs: [],
+            analysisStart: base,
+            analysisEnd: glucose.last!.date
+        )
+        let pumpBasal = try profile().basalSchedule.hourlyValues()
+
+        let all = try ChainedTuner(scope: .all).run(inputs: inputs).output
+        #expect(all.tunedBasalHourly != pumpBasal)
+
+        let basalOnly = try ChainedTuner(scope: .basal).run(inputs: inputs).output
+        #expect(basalOnly.tunedBasalHourly != pumpBasal)
+        #expect(basalOnly.sensitivitySchedule.allSatisfy { $0.tunedValue == $0.pumpValue })
+        #expect(basalOnly.carbRatioSchedule.allSatisfy { $0.tunedValue == $0.pumpValue })
+
+        for scope in [TuningScope.sensitivity, .carbRatio] {
+            let output = try ChainedTuner(scope: scope).run(inputs: inputs).output
+            #expect(output.tunedBasalHourly == pumpBasal)
+            if scope != .sensitivity {
+                #expect(output.sensitivitySchedule.allSatisfy { $0.tunedValue == $0.pumpValue })
+            }
+            if scope != .carbRatio {
+                #expect(output.carbRatioSchedule.allSatisfy { $0.tunedValue == $0.pumpValue })
+            }
+        }
+    }
+
     @Test("chained run compounds movement further than a single run, within pump caps")
     func chainingCompounds() throws {
         // Three days of glucose drifting upward with no insulin: persistent

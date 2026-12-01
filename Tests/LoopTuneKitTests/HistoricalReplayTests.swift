@@ -469,7 +469,12 @@ struct ChainedHistoricalContextTests {
         #expect(result.output == equivalent.output)
         #expect(result.daysMissingByHour == equivalent.daysMissingByHour)
         // The single-profile replay this replaces gives a different answer.
-        #expect(result.output != reinterpreted.output)
+        // A pre-change meal moves only carb-absorption residuals, which the
+        // meal-period carb ratio does not use, so its recommendation cannot
+        // show the difference; the diagnostics suite checks its replay.
+        if input == .bolus {
+            #expect(result.output != reinterpreted.output)
+        }
     }
 
     @Test("the pipeline applies recorded settings to a change before the window", arguments: PreChangeInput.allCases)
@@ -497,7 +502,9 @@ struct ChainedHistoricalContextTests {
         #expect(recommendation.totalSamples == equivalent.totalSamples)
         #expect(recommendation.categoryCounts == equivalent.categoryCounts)
         #expect(values(recommendation) == values(equivalent))
-        #expect(values(recommendation) != values(reinterpreted))
+        if input == .bolus {
+            #expect(values(recommendation) != values(reinterpreted))
+        }
     }
 }
 

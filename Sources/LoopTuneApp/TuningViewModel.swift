@@ -2,9 +2,9 @@ import Foundation
 import Observation
 import LoopTuneKit
 
-/// Drives the tuning flow for the UI: holds the connection form state, runs the
-/// pipeline off the main actor, persists completed runs, and exposes the run
-/// history for the sidebar.
+/// Drives one person's window: runs the pipeline off the main actor with that
+/// person's settings, persists completed runs, and exposes their run history
+/// for the sidebar.
 @MainActor
 @Observable
 final class TuningViewModel {
@@ -15,112 +15,70 @@ final class TuningViewModel {
         case failed(String)
     }
 
-    // Connection form
-    var urlString: String = "" {
-        didSet {
-            guard !isRestoring else { return }
-            let oldAccount = CredentialStore.accountKey(from: oldValue)
-            let newAccount = CredentialStore.accountKey(from: urlString)
-            if oldAccount != newAccount {
-                token = newAccount.flatMap(store.token(forHost:)) ?? ""
-            }
-        }
-    }
-    var token: String = ""
-    var days: Int = 7
-    var insulinType: InsulinType = .novolog
+    let personID: String
 
     // State
     var phase: Phase = .idle
     var notice: String?
-    /// Saved runs, newest first (the sidebar list).
+    /// This person's saved runs, newest first (the sidebar list).
     var runs: [SavedRun] = []
     /// The run currently shown in the detail pane.
     var selectedRunID: String?
 
-    private let store: any ConnectionSettingsStore
-    private let runStore: RunStore
+    private let people: PeopleStore
     private let runner: AnalysisRunner
-    private var isRestoring = false
     /// The analysis in flight, if any. Tests await it to observe completion.
     @ObservationIgnored private(set) var runTask: Task<Void, Never>?
+
+    var person: Person? { people.person(id: personID) }
 
     var selectedRun: SavedRun? {
         runs.first { $0.id == selectedRunID }
     }
 
-    init(
-        store: any ConnectionSettingsStore = CredentialStore(),
-        runStore: RunStore = RunStore(),
-        runner: @escaping AnalysisRunner = liveAnalysis
-    ) {
-        self.store = store
-        self.runStore = runStore
+    init(personID: String, people: PeopleStore, runner: @escaping AnalysisRunner = liveAnalysis) {
+        self.personID = personID
+        self.people = people
         self.runner = runner
-        isRestoring = true
-        restore()
-        isRestoring = false
-        runs = runStore.loadAll()
+        runs = people.runs(for: personID)
         selectedRunID = runs.first?.id
     }
 
-    /// True while an analysis is pending. The sidebar locks the connection and
-    /// analysis settings so the form keeps showing the request in flight.
+    /// True while an analysis is pending.
     var isRunning: Bool {
         phase == .running
     }
 
     var canRun: Bool {
-        !urlString.trimmingCharacters(in: .whitespaces).isEmpty && !isRunning
-    }
-
-    /// Restore the last-used connection settings (token from the Keychain).
-    private func restore() {
-        if let saved = store.restoreURL() {
-            urlString = saved
-            if let host = CredentialStore.accountKey(from: saved), let savedToken = store.token(forHost: host) {
-                token = savedToken
-            }
-        }
-        if let savedDays = store.days { days = savedDays }
-        if let raw = store.insulinTypeRaw, let type = InsulinType(rawValue: raw) { insulinType = type }
-    }
-
-    /// Persist the settings that produced a successful analysis (token to the
-    /// Keychain). They come from the request captured at start, never the live
-    /// form, so an edit made while the run was pending cannot be saved as the
-    /// successful configuration or delete the token that worked.
-    private func persistSettings(from request: AnalysisRequest) {
-        if let sanitized = CredentialStore.sanitizedURLString(request.urlString) {
-            store.urlString = sanitized
-            if urlString == request.urlString {
-                urlString = sanitized
-            }
-        }
-        store.days = request.configuration.days
-        store.insulinTypeRaw = request.configuration.insulinType.rawValue
-        if let host = CredentialStore.accountKey(from: request.urlString),
-           !store.saveToken(request.token, forHost: host) {
-            notice = "The analysis succeeded, but the access token could not be saved to Keychain."
-        }
+        guard let person else { return false }
+        return !person.siteURL.trimmingCharacters(in: .whitespaces).isEmpty && !isRunning
     }
 
     func run() {
-        guard canRun else { return }
+        guard canRun, let person else { return }
         phase = .running
         notice = nil
 
         let request = AnalysisRequest(
-            urlString: urlString,
-            token: token,
-            configuration: TuningConfiguration(days: days, insulinType: insulinType),
+            urlString: person.siteURL,
+            token: people.token(for: person),
+            configuration: TuningConfiguration(
+                days: person.days,
+                insulinType: person.insulinType,
+                scheduleBlocks: person.scheduleBlocks,
+                inRange: person.inRange
+            ),
             endingAt: Date()
         )
         let runner = self.runner
+        let personID = personID
 
         runTask = Task {
             do {
                 let output = try await runner(request)
+                guard let all = output.reports.first(where: { $0.scope == .all }) else {
+                    throw TuningPipeline.PipelineError.noGlucose
+                }
 
                 let run = SavedRun(
                     id: RunStore.makeID(createdAt: request.endingAt),
@@ -128,16 +86,17 @@ final class TuningViewModel {
                     origin: output.origin,
                     days: request.configuration.days,
                     insulinType: request.configuration.insulinType,
-                    recommendation: output.recommendation,
-                    diagnostics: output.diagnostics
+                    recommendation: all.recommendation,
+                    diagnostics: all.diagnostics,
+                    scopedReports: output.reports,
+                    personID: personID
                 )
-                if !self.runStore.save(run) {
+                if !self.people.runStore.save(run) {
                     self.notice = "The analysis succeeded, but its history file could not be saved."
                 }
                 self.runs.insert(run, at: 0)
                 self.selectedRunID = run.id
                 self.phase = .done
-                self.persistSettings(from: request)
             } catch {
                 self.phase = .failed(Self.describe(error))
             }
@@ -145,7 +104,7 @@ final class TuningViewModel {
     }
 
     func deleteRun(id: String) {
-        guard runStore.delete(id: id) else {
+        guard people.runStore.delete(id: id) else {
             notice = "That saved analysis could not be deleted."
             return
         }

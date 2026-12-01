@@ -90,63 +90,17 @@ struct NoEvidenceCapTests {
         #expect(tuner.tune(samples: [], currentISF: 45, pumpISF: 40) == 45)
     }
 
-    @Test("scalar CR tuner caps a historical value on every untuned return")
-    func scalarCarbRatio() {
+    @Test("CR tuner caps a historical value for a block without evidence")
+    func untunedCarbRatio() {
         let tuner = CarbRatioTuner()
-
-        // No meal carbs.
-        let empty = tuner.tuneWithEvidence(
-            mealDeviations: 0,
-            totalMealCarbs: 0,
-            replayISF: 100,
-            targetISF: 100,
-            currentCR: 30,
-            pumpCR: 10
-        )
-        #expect(empty.value == maxCR)
-        #expect(empty.untuned)
-        #expect(tuner.tune(
-            samples: [],
-            totalMealCarbs: 0,
-            replayISF: 100,
-            targetISF: 100,
-            currentCR: 30,
-            pumpCR: 10
-        ) == maxCR)
-
-        // The residual makes carb sensitivity non-positive.
-        let rejected = tuner.tuneWithEvidence(
-            mealDeviations: -1_000,
-            totalMealCarbs: 10,
-            replayISF: 30,
-            targetISF: 30,
-            currentCR: 3,
-            pumpCR: 10
-        )
-        #expect(rejected.value == minCR)
-        #expect(rejected.untuned)
-
+        // A historical value above the limits is capped.
+        #expect(tuner.untunedValue(currentCR: 30, pumpCR: 10) == maxCR)
+        // And one below them.
+        #expect(tuner.untunedValue(currentCR: 3, pumpCR: 10) == minCR)
         // An unusable current value falls back to the pump baseline.
-        let invalid = tuner.tuneWithEvidence(
-            mealDeviations: 0,
-            totalMealCarbs: 0,
-            replayISF: 100,
-            targetISF: 100,
-            currentCR: 0,
-            pumpCR: 10
-        )
-        #expect(invalid.value == 10)
-        #expect(invalid.untuned)
-
+        #expect(tuner.untunedValue(currentCR: 0, pumpCR: 10) == 10)
         // A current value already inside the limits carries forward unchanged.
-        #expect(tuner.tune(
-            samples: [],
-            totalMealCarbs: 0,
-            replayISF: 100,
-            targetISF: 100,
-            currentCR: 11,
-            pumpCR: 10
-        ) == 11)
+        #expect(tuner.untunedValue(currentCR: 11, pumpCR: 10) == 11)
     }
 
     @Test("schedule tuners cap historical blocks that have no eligible evidence")
@@ -167,16 +121,14 @@ struct NoEvidenceCapTests {
         let carbRatio = CarbRatioTuner().tuneSchedule(
             samples: [],
             eligibleCarbs: [],
-            attributionCarbs: [],
+            doses: [],
             currentProfile: historical,
-            pumpSchedule: pump.carbRatioSchedule,
-            tunedSensitivity: sensitivity
+            pumpSchedule: pump.carbRatioSchedule
         )
-        #expect(carbRatio.count == 1)
-        #expect(carbRatio[0].tunedValue == maxCR)
-        #expect(carbRatio[0].pumpValue == 10)
-        #expect(carbRatio[0].untuned)
-        #expect(carbRatio[0].evidenceCount == 0)
+        // A flat carb ratio gets the meal blocks, each capped.
+        #expect(carbRatio.count == 4)
+        #expect(carbRatio.allSatisfy { $0.tunedValue == maxCR && $0.pumpValue == 10 })
+        #expect(carbRatio.allSatisfy { $0.untuned && $0.evidenceCount == 0 })
     }
 
     @Test("final recommendation keeps the pump value for blocks without evidence, not the historical value")
@@ -209,13 +161,14 @@ struct NoEvidenceCapTests {
         #expect(recommendation.sensitivity.recommendedValue == 40)
         #expect(recommendation.sensitivity.rawTunedValue == 40)
 
-        #expect(recommendation.carbRatioSchedule.count == 1)
-        let carbRatio = recommendation.carbRatioSchedule[0]
-        #expect(carbRatio.parameter.pumpValue == 10)
-        #expect(carbRatio.parameter.recommendedValue == 10)
-        #expect(carbRatio.evidenceStatus == .insufficientData)
-        #expect(carbRatio.insufficientEvidence?.interpolated == nil)
-        #expect(carbRatio.evidenceDescription("meals") == "no data")
+        #expect(recommendation.carbRatioSchedule.count == 4)
+        for carbRatio in recommendation.carbRatioSchedule {
+            #expect(carbRatio.parameter.pumpValue == 10)
+            #expect(carbRatio.parameter.recommendedValue == 10)
+            #expect(carbRatio.evidenceStatus == .insufficientData)
+            #expect(carbRatio.insufficientEvidence?.interpolated == nil)
+            #expect(carbRatio.evidenceDescription("meals") == "no data")
+        }
         #expect(recommendation.carbRatio.recommendedValue == 10)
     }
 
@@ -261,13 +214,15 @@ struct NoEvidenceCapTests {
             #expect(block.evidenceCount == 0)
         }
         #expect(recommendation.sensitivity.recommendedValue == 40)
-        #expect(recommendation.carbRatioSchedule.count == 1)
-        let carbRatio = recommendation.carbRatioSchedule[0]
-        #expect(carbRatio.parameter.pumpValue == 10)
-        #expect(carbRatio.parameter.recommendedValue == 10)
-        #expect(carbRatio.evidenceStatus == .insufficientData)
-        #expect(carbRatio.insufficientEvidence?.interpolated == nil)
-        #expect(carbRatio.evidenceCount == 0)
+        // A flat carb ratio gets the meal blocks.
+        #expect(recommendation.carbRatioSchedule.count == 4)
+        for carbRatio in recommendation.carbRatioSchedule {
+            #expect(carbRatio.parameter.pumpValue == 10)
+            #expect(carbRatio.parameter.recommendedValue == 10)
+            #expect(carbRatio.evidenceStatus == .insufficientData)
+            #expect(carbRatio.insufficientEvidence?.interpolated == nil)
+            #expect(carbRatio.evidenceCount == 0)
+        }
 
         // Every output says so instead of presenting 57.143.
         let report = TuningReport.render(recommendation)

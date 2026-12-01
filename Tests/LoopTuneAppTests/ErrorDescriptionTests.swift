@@ -39,11 +39,16 @@ struct ErrorDescriptionTests {
         let suite = "LoopTuneTests.ErrorDescription.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let runStore = RunStore(directory: FileManager.default.temporaryDirectory
-            .appendingPathComponent("looptune-app-runs-\(UUID().uuidString)", isDirectory: true))
-        let model = TuningViewModel(store: CredentialStore(defaults: defaults), runStore: runStore) { _ in throw refused }
-        model.urlString = "http://127.0.0.1:1"
-        model.token = token
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("looptune-app-people-\(UUID().uuidString)", isDirectory: true)
+        let people = PeopleStore(
+            directory: directory,
+            defaults: defaults,
+            runStore: RunStore(directory: directory.appendingPathComponent("Runs", isDirectory: true))
+        )
+        let person = Person(name: "Test", siteURL: "http://127.0.0.1:1")
+        people.save(person, token: "")
+        let model = TuningViewModel(personID: person.id, people: people) { _ in throw refused }
         model.run()
         await model.runTask?.value
 

@@ -5,9 +5,16 @@ public struct CategorizerOptions: Sendable, Equatable {
     /// Treat all UAM (unannounced-meal) data as basal. Loop has no UAM, so this
     /// defaults to `true` (matching nighttune's default for full-closed-loop use).
     public var categorizeUAMAsBasal: Bool
+    /// Count the whole meal period as meal data: from carbs on board until
+    /// carbs are gone and net insulin on board is below half the scheduled
+    /// basal (the carb ratio's meal period). Loop's dynamic absorption
+    /// "finishes" carbs early, so without this a slow meal's continued rise
+    /// lands in UAM and then basal.
+    public var mealPeriodIsMeal: Bool
 
-    public init(categorizeUAMAsBasal: Bool = true) {
+    public init(categorizeUAMAsBasal: Bool = true, mealPeriodIsMeal: Bool = true) {
         self.categorizeUAMAsBasal = categorizeUAMAsBasal
+        self.mealPeriodIsMeal = mealPeriodIsMeal
     }
 }
 
@@ -30,6 +37,7 @@ public struct Categorizer: Sendable {
     public func categorize(_ samples: [DeviationSample]) -> [CategorizedSample] {
         var absorbing = false
         var uam = false
+        var inMealPeriod = false
         var previousDate: Date?
         var result: [CategorizedSample] = []
 
@@ -37,6 +45,7 @@ public struct Categorizer: Sendable {
             if let previousDate, sample.date.timeIntervalSince(previousDate) > Self.stateResetGap {
                 absorbing = false
                 uam = false
+                inMealPeriod = false
             }
             previousDate = sample.date
             let scheduledBasal = profile.basalSchedule.value(at: sample.date, timeZone: profile.timeZone)
@@ -47,7 +56,12 @@ public struct Categorizer: Sendable {
             let deviation = sample.deviation
             let category: DeviationCategory
 
-            if sample.carbsOnBoard > 0 || absorbing {
+            if options.mealPeriodIsMeal {
+                inMealPeriod = sample.carbsOnBoard > 0
+                    || (inMealPeriod && sample.insulinOnBoard > scheduledBasal / 2)
+            }
+
+            if sample.carbsOnBoard > 0 || absorbing || inMealPeriod {
                 // Meal / carb absorption.
                 if sample.insulinOnBoard < scheduledBasal / 2 {
                     absorbing = false

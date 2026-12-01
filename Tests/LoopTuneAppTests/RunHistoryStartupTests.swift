@@ -35,7 +35,14 @@ struct RunHistoryStartupTests {
         try JSONSerialization.data(withJSONObject: object)
             .write(to: directory.appendingPathComponent(corruptID).appendingPathExtension("json"))
 
-        let model = TuningViewModel(store: CredentialStore(defaults: defaults), runStore: runStore)
+        let people = PeopleStore(
+            directory: directory.appendingPathComponent("People", isDirectory: true),
+            defaults: defaults,
+            runStore: runStore
+        )
+        let person = Person(name: "Test", siteURL: "https://site")
+        people.save(person, token: "")
+        let model = TuningViewModel(personID: person.id, people: people)
         #expect(model.runs.map(\.id) == [valid.id])
         #expect(model.selectedRunID == valid.id)
     }

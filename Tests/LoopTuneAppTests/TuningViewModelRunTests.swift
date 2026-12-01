@@ -9,42 +9,61 @@ struct TuningViewModelRunTests {
     private let siteA = "https://site-a.example.com"
     private let siteB = "https://site-b.example.com"
 
-    @Test("a successful run persists the request it ran")
-    func persistsRequestOnSuccess() async throws {
-        let store = InMemorySettingsStore()
+    /// A people store in a temporary directory with one person on `site`.
+    private func makeModel(
+        site: String,
+        runStore: RunStore? = nil,
+        runner: ControlledRunner
+    ) -> (TuningViewModel, PeopleStore, Person) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("looptune-app-people-\(UUID().uuidString)", isDirectory: true)
+        let defaults = UserDefaults(suiteName: "LoopTuneTests.Run.\(UUID().uuidString)")!
+        let people = PeopleStore(
+            directory: directory,
+            defaults: defaults,
+            runStore: runStore ?? RunStore(directory: directory.appendingPathComponent("Runs", isDirectory: true))
+        )
+        let person = Person(name: "Test", siteURL: site, days: 14, insulinType: .fiasp, scheduleBlocks: .sixHours)
+        // An empty token leaves the Keychain alone.
+        people.save(person, token: "")
+        let model = TuningViewModel(personID: person.id, people: people, runner: runner.run)
+        return (model, people, person)
+    }
+
+    @Test("a run uses the person's settings and saves the run as theirs")
+    func runsWithPersonSettings() async throws {
         let runner = ControlledRunner()
-        let model = TuningViewModel(store: store, runStore: Self.temporaryRunStore(), runner: runner.run)
-        model.urlString = "HTTPS://Site-A.example.com/api/v1?token=pasted"
-        model.token = "token-a"
-        model.days = 14
-        model.insulinType = .fiasp
+        var (model, people, person) = makeModel(site: siteA, runner: runner)
+        person.inRange = 72...144
+        people.save(person, token: "")
 
         model.run()
         try await runner.waitForRequest()
         let request = try #require(runner.requests.first)
-        #expect(request.token == "token-a")
+        #expect(request.urlString == siteA)
         #expect(request.configuration.days == 14)
+        #expect(request.configuration.insulinType == .fiasp)
+        #expect(request.configuration.scheduleBlocks == .sixHours)
+        #expect(request.configuration.inRange == 72...144)
         try runner.succeed(origin: siteA)
         await model.runTask?.value
 
         #expect(model.phase == .done)
         #expect(model.notice == nil)
-        #expect(store.urlString == siteA)
-        #expect(model.urlString == siteA)
-        #expect(store.days == 14)
-        #expect(store.insulinTypeRaw == InsulinType.fiasp.rawValue)
-        #expect(store.tokens == ["site-a.example.com": "token-a"])
         let run = try #require(model.selectedRun)
+        #expect(run.personID == person.id)
         #expect(run.siteHost == "site-a.example.com")
+        #expect(run.source.label == siteA)
         #expect(run.days == 14)
         #expect(run.insulinType == .fiasp)
+        #expect(run.hasScopedReports)
+        #expect(people.runs(for: person.id).map(\.id) == [run.id])
     }
 
-    @Test("settings are locked only while a run is pending")
-    func settingsLockedWhileRunning() async throws {
+    @Test("Analyze is locked only while a run is pending")
+    func lockedWhileRunning() async throws {
         let runner = ControlledRunner()
-        let model = TuningViewModel(store: InMemorySettingsStore(), runStore: Self.temporaryRunStore(), runner: runner.run)
-        model.urlString = siteA
+        let (model, _, _) = makeModel(site: siteA, runner: runner)
         #expect(!model.isRunning)
 
         model.run()
@@ -67,67 +86,32 @@ struct TuningViewModelRunTests {
         #expect(model.canRun)
     }
 
-    @Test("clearing the token during a run keeps the token that succeeded")
-    func clearedTokenDuringRun() async throws {
-        let store = InMemorySettingsStore(urlString: siteA, tokens: ["site-a.example.com": "token-a"])
+    @Test("editing the person during a run saves the settings the run used")
+    func editedDuringRun() async throws {
         let runner = ControlledRunner()
-        let model = TuningViewModel(store: store, runStore: Self.temporaryRunStore(), runner: runner.run)
-        #expect(model.token == "token-a")
+        var (model, people, person) = makeModel(site: siteA, runner: runner)
 
         model.run()
         try await runner.waitForRequest()
-        model.token = ""
+        person.siteURL = siteB
+        person.days = 30
+        person.insulinType = .lyumjev
+        people.save(person, token: "")
         try runner.succeed(origin: siteA)
         await model.runTask?.value
 
         #expect(model.phase == .done)
-        #expect(store.tokens == ["site-a.example.com": "token-a"])
-        #expect(store.urlString == siteA)
-    }
-
-    @Test("switching site, window, and insulin during a run persists the run's settings")
-    func switchedSettingsDuringRun() async throws {
-        let store = InMemorySettingsStore(
-            urlString: siteA,
-            days: 7,
-            insulinTypeRaw: InsulinType.novolog.rawValue,
-            tokens: ["site-a.example.com": "token-a", "site-b.example.com": "token-b"]
-        )
-        let runner = ControlledRunner()
-        let model = TuningViewModel(store: store, runStore: Self.temporaryRunStore(), runner: runner.run)
-
-        model.run()
-        try await runner.waitForRequest()
-        model.urlString = siteB
-        model.token = "edited-b"
-        model.days = 30
-        model.insulinType = .lyumjev
-        try runner.succeed(origin: siteA)
-        await model.runTask?.value
-
-        #expect(model.phase == .done)
-        #expect(store.urlString == siteA)
-        #expect(store.days == 7)
-        #expect(store.insulinTypeRaw == InsulinType.novolog.rawValue)
-        #expect(store.tokens == ["site-a.example.com": "token-a", "site-b.example.com": "token-b"])
         let run = try #require(model.selectedRun)
-        #expect(run.siteHost == "site-a.example.com")
         #expect(run.source.label == siteA)
-        #expect(run.days == 7)
-        #expect(run.insulinType == .novolog)
-        // Completion leaves the form alone rather than overwriting edits.
-        #expect(model.urlString == siteB)
-        #expect(model.days == 30)
+        #expect(run.days == 14)
+        #expect(run.insulinType == .fiasp)
+        #expect(people.person(id: person.id)?.days == 30)
     }
 
-    @Test("a failed run persists nothing")
-    func failurePersistsNothing() async throws {
-        let store = InMemorySettingsStore()
+    @Test("a failed run saves nothing")
+    func failureSavesNothing() async throws {
         let runner = ControlledRunner()
-        let runStore = Self.temporaryRunStore()
-        let model = TuningViewModel(store: store, runStore: runStore, runner: runner.run)
-        model.urlString = siteA
-        model.token = "wrong-token"
+        let (model, people, person) = makeModel(site: siteA, runner: runner)
 
         model.run()
         try await runner.waitForRequest()
@@ -135,32 +119,8 @@ struct TuningViewModelRunTests {
         await model.runTask?.value
 
         #expect(model.phase == .failed(TuningViewModel.describe(NightscoutError.unauthorized)))
-        #expect(store.urlString == nil)
-        #expect(store.days == nil)
-        #expect(store.insulinTypeRaw == nil)
-        #expect(store.tokens.isEmpty)
         #expect(model.runs.isEmpty)
-        #expect(runStore.loadAll().isEmpty)
-    }
-
-    @Test("a Keychain failure after success is reported")
-    func tokenSaveFailureNotice() async throws {
-        let store = InMemorySettingsStore()
-        store.failsTokenSaves = true
-        let runner = ControlledRunner()
-        let model = TuningViewModel(store: store, runStore: Self.temporaryRunStore(), runner: runner.run)
-        model.urlString = siteA
-        model.token = "token-a"
-
-        model.run()
-        try await runner.waitForRequest()
-        try runner.succeed(origin: siteA)
-        await model.runTask?.value
-
-        #expect(model.phase == .done)
-        #expect(model.notice == "The analysis succeeded, but the access token could not be saved to Keychain.")
-        #expect(store.urlString == siteA)
-        #expect(model.selectedRun != nil)
+        #expect(people.runs(for: person.id).isEmpty)
     }
 
     @Test("a history save failure after success is reported")
@@ -171,14 +131,12 @@ struct TuningViewModelRunTests {
             .appendingPathComponent("looptune-blocked-\(UUID().uuidString)")
         try Data().write(to: blocker)
         defer { try? FileManager.default.removeItem(at: blocker) }
-        let store = InMemorySettingsStore()
         let runner = ControlledRunner()
-        let model = TuningViewModel(
-            store: store,
+        let (model, _, _) = makeModel(
+            site: siteA,
             runStore: RunStore(directory: blocker.appendingPathComponent("Runs", isDirectory: true)),
-            runner: runner.run
+            runner: runner
         )
-        model.urlString = siteA
 
         model.run()
         try await runner.waitForRequest()
@@ -188,128 +146,37 @@ struct TuningViewModelRunTests {
         #expect(model.phase == .done)
         #expect(model.notice == "The analysis succeeded, but its history file could not be saved.")
         #expect(model.selectedRun?.siteHost == "site-a.example.com")
-        #expect(store.urlString == siteA)
     }
 
-    @Test("restoring a saved URL with user information shows and keeps it without")
-    func restoreRemovesUserInfo() {
-        let store = InMemorySettingsStore(
-            urlString: "https://audit-user:audit-password@Site-A.example.com:8443",
-            tokens: ["site-a.example.com:8443": "token-a"]
-        )
-        let model = TuningViewModel(store: store, runStore: Self.temporaryRunStore(), runner: ControlledRunner().run)
-
-        #expect(model.urlString == "https://site-a.example.com:8443")
-        #expect(model.token == "token-a")
-        #expect(store.urlString == "https://site-a.example.com:8443")
-
-        let invalid = InMemorySettingsStore(urlString: "ftp://audit-user:audit-password@site-a.example.com")
-        let emptyModel = TuningViewModel(store: invalid, runStore: Self.temporaryRunStore(), runner: ControlledRunner().run)
-        #expect(emptyModel.urlString == "")
-        #expect(invalid.urlString == nil)
-    }
-
-    @Test("a run entered with user information saves and restores without it")
-    func userInfoRoundTrip() async throws {
-        let store = InMemorySettingsStore()
-        let runner = ControlledRunner()
-        let model = TuningViewModel(store: store, runStore: Self.temporaryRunStore(), runner: runner.run)
-        model.urlString = "https://audit-user:audit-password@site-a.example.com:8443/api"
-        model.token = "token-a"
-
-        model.run()
-        try await runner.waitForRequest()
-        // The origin the live runner reports for the URL as entered.
-        let entered = try #require(runner.requests.last).urlString
-        try runner.succeed(origin: NightscoutClient(rawURLString: entered, credentials: .none).origin.description)
-        await model.runTask?.value
-
-        #expect(model.phase == .done)
-        #expect(model.selectedRun?.source.label == "https://site-a.example.com:8443")
-        #expect(store.urlString == "https://site-a.example.com:8443")
-        #expect(model.urlString == "https://site-a.example.com:8443")
-        #expect(store.tokens == ["site-a.example.com:8443": "token-a"])
-
-        let relaunched = TuningViewModel(store: store, runStore: Self.temporaryRunStore(), runner: runner.run)
-        #expect(relaunched.urlString == "https://site-a.example.com:8443")
-        #expect(relaunched.token == "token-a")
-    }
-
-    @Test("history shows each run's own site, including sites that differ only by port")
+    @Test("history keeps each run's own site, including sites that differ only by port")
     func historyShowsEachRunsSource() async throws {
         let siteOn1337 = "http://localhost:1337"
         let siteOn8080 = "http://localhost:8080"
         let runner = ControlledRunner()
-        let runStore = Self.temporaryRunStore()
-        let model = TuningViewModel(store: InMemorySettingsStore(), runStore: runStore, runner: runner.run)
+        var (model, people, person) = makeModel(site: siteOn1337, runner: runner)
 
         var ids: [String: String] = [:]
         for site in [siteOn1337, siteOn8080] {
-            model.urlString = site
+            person.siteURL = site
+            people.save(person, token: "")
             model.run()
             try await runner.waitForRequest()
             try runner.succeed(origin: site)
             await model.runTask?.value
             ids[site] = try #require(model.selectedRun).id
         }
-        model.urlString = siteB
 
-        for site in [siteOn1337, siteOn8080, siteOn1337] {
-            model.selectedRunID = ids[site]
-            #expect(model.selectedRun?.source.label == site)
-        }
+        let current = try #require(people.person(id: person.id))
+        let runs = Dictionary(uniqueKeysWithValues: model.runs.map { ($0.id, $0) })
+        #expect(runs[ids[siteOn1337]!]?.source.label == siteOn1337)
+        #expect(runs[ids[siteOn8080]!]?.source.label == siteOn8080)
+        // Only the run from the site the person no longer uses shows its source.
+        #expect(!current.isSource(of: runs[ids[siteOn1337]!]!))
+        #expect(current.isSource(of: runs[ids[siteOn8080]!]!))
 
-        // The history list reloaded from disk keeps both ports apart.
-        let reloaded = TuningViewModel(store: InMemorySettingsStore(urlString: siteB), runStore: runStore, runner: runner.run)
-        let labels = Dictionary(uniqueKeysWithValues: reloaded.runs.map { ($0.id, $0.source.label) })
-        #expect(labels == [ids[siteOn1337]!: siteOn1337, ids[siteOn8080]!: siteOn8080])
-    }
-
-    private static func temporaryRunStore() -> RunStore {
-        RunStore(directory: FileManager.default.temporaryDirectory
-            .appendingPathComponent("looptune-app-runs-\(UUID().uuidString)", isDirectory: true))
-    }
-}
-
-/// Connection settings held in memory, so tests never reach the Keychain or a
-/// UserDefaults domain.
-private final class InMemorySettingsStore: ConnectionSettingsStore {
-    var urlString: String?
-    var days: Int?
-    var insulinTypeRaw: String?
-    var tokens: [String: String]
-    var failsTokenSaves = false
-
-    init(urlString: String? = nil, days: Int? = nil, insulinTypeRaw: String? = nil, tokens: [String: String] = [:]) {
-        self.urlString = urlString
-        self.days = days
-        self.insulinTypeRaw = insulinTypeRaw
-        self.tokens = tokens
-    }
-
-    /// Cleans with the live store's sanitizer and writes the result back the
-    /// way `CredentialStore.restoreURL()` does.
-    func restoreURL() -> String? {
-        guard let saved = urlString else { return nil }
-        let sanitized = CredentialStore.sanitizedURLString(saved)
-        if sanitized != saved {
-            urlString = sanitized
-        }
-        return sanitized
-    }
-
-    func saveToken(_ token: String?, forHost host: String) -> Bool {
-        guard !failsTokenSaves else { return false }
-        if let token, !token.isEmpty {
-            tokens[host] = token
-        } else {
-            tokens[host] = nil
-        }
-        return true
-    }
-
-    func token(forHost host: String) -> String? {
-        tokens[host]
+        // Reloaded from disk, both runs still belong to the person.
+        let reloaded = TuningViewModel(personID: person.id, people: people, runner: runner.run)
+        #expect(Set(reloaded.runs.map(\.id)) == Set(ids.values))
     }
 }
 
@@ -389,7 +256,10 @@ private final class ControlledRunner: @unchecked Sendable {
             daySummaries: [], hourlyDeviation: [],
             meanAbsDeviationBefore: 4, meanAbsDeviationAfter: 3
         )
-        resume(with: .success((recommendation, diagnostics, siteOrigin)))
+        let reports = TuningScope.allCases.map {
+            ScopedRunReport(scope: $0, recommendation: recommendation, diagnostics: diagnostics)
+        }
+        resume(with: .success((reports, siteOrigin)))
     }
 
     func fail(_ error: Error) {

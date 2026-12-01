@@ -10,11 +10,28 @@ public struct TuningConfiguration: Sendable {
     public var insulinType: InsulinType
     /// Treat unannounced-meal data as basal (Loop has no UAM).
     public var categorizeUAMAsBasal: Bool
+    /// Which settings may change; the rest stay as they are in Loop.
+    public var scope: TuningScope
+    /// Time blocks suggested when Loop has one all-day ISF or carb ratio.
+    public var scheduleBlocks: ScheduleBlocks
+    /// In-range limits (mg/dL) for the reported time in range. Tuning does
+    /// not use them.
+    public var inRange: ClosedRange<Double>
 
-    public init(days: Int = 7, insulinType: InsulinType = .novolog, categorizeUAMAsBasal: Bool = true) {
+    public init(
+        days: Int = 7,
+        insulinType: InsulinType = .novolog,
+        categorizeUAMAsBasal: Bool = true,
+        scope: TuningScope = .all,
+        scheduleBlocks: ScheduleBlocks = .meals,
+        inRange: ClosedRange<Double> = RunDiagnostics.defaultInRange
+    ) {
         self.days = min(30, max(1, days))
         self.insulinType = insulinType
         self.categorizeUAMAsBasal = categorizeUAMAsBasal
+        self.scope = scope
+        self.scheduleBlocks = scheduleBlocks
+        self.inRange = inRange
     }
 }
 
@@ -151,7 +168,11 @@ public struct TuningPipeline: Sendable {
         ).count > 1
 
         if days > 1 || hasTherapyChangeInReplay {
-            let result = try ChainedTuner(options: options).run(inputs: chainInputs)
+            let result = try ChainedTuner(
+                options: options,
+                scope: configuration.scope,
+                blocks: configuration.scheduleBlocks
+            ).run(inputs: chainInputs)
             // Every tuned segment already holds `minimumEvidenceDuration`, so
             // this rejects only a run in which no segment was tuned.
             guard result.output.totalSamples >= Self.minimumUsableSamples else {
@@ -189,14 +210,11 @@ public struct TuningPipeline: Sendable {
             )
         }
 
-        let tuner = LoopTuner(options: options)
-        let attributionStart = inputs.analysisStart.addingTimeInterval(-ReplayEngine.carbLookback)
+        let tuner = LoopTuner(options: options, scope: configuration.scope, blocks: configuration.scheduleBlocks)
         let output = try tuner.tune(
             deviations: deviations,
             carbs: inputs.eligibleCarbs(from: inputs.analysisStart, to: inputs.analysisEnd),
-            attributionCarbs: inputs.carbs.filter {
-                $0.date >= attributionStart && $0.date <= inputs.analysisEnd
-            },
+            doses: inputs.doses,
             currentProfile: profile,
             pumpProfile: profile,
             analysisStart: inputs.analysisStart,
@@ -335,9 +353,42 @@ public struct TuningPipeline: Sendable {
         let recommendation = try run(inputs: configuredInputs, configuration: configuration)
         let diagnostics = try await DiagnosticsBuilder().build(
             inputs: configuredInputs,
-            recommendation: recommendation
+            recommendation: recommendation,
+            inRange: configuration.inRange
         )
         return (recommendation, diagnostics, client.origin)
+    }
+
+    /// Fetch once, then tune and diagnose every `TuningScope` concurrently:
+    /// all settings together, and each setting on its own. Reports come back
+    /// in `TuningScope.allCases` order.
+    public func runAllScopes(
+        client: NightscoutClient,
+        configuration: TuningConfiguration,
+        endingAt end: Date,
+        cache: DayCache? = nil
+    ) async throws -> (reports: [ScopedRunReport], origin: SiteOrigin) {
+        let inputs = try await fetchInputs(client: client, configuration: configuration, endingAt: end, cache: cache)
+        let configuredInputs = Self.applyingConfiguration(configuration, to: inputs)
+        let reports = try await withThrowingTaskGroup(of: ScopedRunReport.self) { group in
+            for scope in TuningScope.allCases {
+                var scoped = configuration
+                scoped.scope = scope
+                group.addTask {
+                    let recommendation = try run(inputs: configuredInputs, configuration: scoped)
+                    let diagnostics = try await DiagnosticsBuilder().build(
+                        inputs: configuredInputs,
+                        recommendation: recommendation,
+                        inRange: configuration.inRange
+                    )
+                    return ScopedRunReport(scope: scope, recommendation: recommendation, diagnostics: diagnostics)
+                }
+            }
+            var collected: [ScopedRunReport] = []
+            for try await report in group { collected.append(report) }
+            return TuningScope.allCases.compactMap { scope in collected.first { $0.scope == scope } }
+        }
+        return (reports, client.origin)
     }
 
     private static func applyingConfiguration(

@@ -19,6 +19,9 @@ struct SegmentReplay: Sendable {
     /// The carbohydrate entries retained for the segment's replay; earlier
     /// meals among them can still explain its residuals.
     var retainedCarbs: [CarbRecord]
+    /// The insulin retained for the segment's replay, for the carb ratio's
+    /// meal periods.
+    var retainedDoses: [DoseRecord]
 }
 
 /// The historical replay context shared by chained tuning and diagnostics
@@ -108,7 +111,8 @@ struct HistoricalReplay: Sendable {
         return SegmentReplay(
             deviations: deviations,
             eligibleDeviations: inputs.eligibleDeviations(deviations),
-            retainedCarbs: retained.carbs
+            retainedCarbs: retained.carbs,
+            retainedDoses: retained.doses
         )
     }
 

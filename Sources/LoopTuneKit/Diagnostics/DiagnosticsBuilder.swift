@@ -13,7 +13,12 @@ import Foundation
 public struct DiagnosticsBuilder: Sendable {
     public init() {}
 
-    public func build(inputs: TuningInputs, recommendation: TuningRecommendation) async throws -> RunDiagnostics {
+    /// `inRange` (mg/dL) sets the limits for each day's time in range.
+    public func build(
+        inputs: TuningInputs,
+        recommendation: TuningRecommendation,
+        inRange: ClosedRange<Double> = RunDiagnostics.defaultInRange
+    ) async throws -> RunDiagnostics {
         let profile = inputs.profile
         let timeZone = profile.timeZone
 
@@ -39,7 +44,17 @@ public struct DiagnosticsBuilder: Sendable {
             glucoseInWindow.map { (date: $0.date, value: $0.milligramsPerDeciliter) },
             timeZone: timeZone
         )
-        let daySummaries = Self.daySummaries(inputs: inputs, timeZone: timeZone)
+        let daySummaries = Self.daySummaries(inputs: inputs, timeZone: timeZone, inRange: inRange)
+        // The fetch includes a lead-in day, so the first local day that
+        // starts before the window still has its doses.
+        let analysisDays = max(1, Int(ceil(inputs.analysisEnd.timeIntervalSince(inputs.analysisStart) / 86_400)))
+        let dailyInsulin = DailyInsulinCalculator.report(
+            doses: inputs.doses,
+            profileHistory: inputs.profileHistory,
+            profile: profile,
+            days: analysisDays,
+            endingAt: inputs.analysisEnd
+        )
 
         return RunDiagnostics(
             glucoseCount: inputs.glucose.count,
@@ -51,7 +66,9 @@ public struct DiagnosticsBuilder: Sendable {
             hourlyDeviation: hourly,
             meanAbsDeviationBefore: meanAbsolute(before),
             meanAbsDeviationAfter: meanAbsolute(after),
-            hourlyGlucose: hourlyGlucose
+            hourlyGlucose: hourlyGlucose,
+            dailyInsulin: dailyInsulin,
+            inRange: inRange
         )
     }
 
@@ -152,7 +169,11 @@ public struct DiagnosticsBuilder: Sendable {
         return sorted[lower] + (sorted[upper] - sorted[lower]) * fraction
     }
 
-    static func daySummaries(inputs: TuningInputs, timeZone: TimeZone) -> [DaySummary] {
+    static func daySummaries(
+        inputs: TuningInputs,
+        timeZone: TimeZone,
+        inRange: ClosedRange<Double> = RunDiagnostics.defaultInRange
+    ) -> [DaySummary] {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
 
@@ -198,8 +219,8 @@ public struct DiagnosticsBuilder: Sendable {
             let acc = byDay[key]!
             let count = acc.glucose.count
             let mean = count > 0 ? acc.glucose.reduce(0, +) / Double(count) : 0
-            let inRange = acc.glucose.filter { $0 >= 70 && $0 <= 180 }.count
-            let tir = count > 0 ? Double(inRange) / Double(count) * 100 : 0
+            let inRangeCount = acc.glucose.filter { inRange.contains($0) }.count
+            let tir = count > 0 ? Double(inRangeCount) / Double(count) * 100 : 0
             return DaySummary(
                 date: key,
                 glucoseCount: count,

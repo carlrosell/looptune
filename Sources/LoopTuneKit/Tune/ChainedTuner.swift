@@ -39,15 +39,26 @@ public struct ChainedTuningResult: Sendable, Equatable {
 public struct ChainedTuner: Sendable {
     let caps: TuningCaps
     let options: CategorizerOptions
+    /// Settings outside the scope stay at the applied (then pump) values.
+    let scope: TuningScope
+    /// Time blocks suggested for an all-day ISF or carb ratio.
+    let blocks: ScheduleBlocks
 
     /// Local hour at which one tuning day ends and the next begins.
     public static let dayBoundaryHour = 4
     /// Minimum CGM evidence for a window to count as tuned (1 hour).
     static let minimumEvidencePerDay = TuningPipeline.minimumEvidenceDuration
 
-    public init(caps: TuningCaps = TuningCaps(), options: CategorizerOptions = CategorizerOptions()) {
+    public init(
+        caps: TuningCaps = TuningCaps(),
+        options: CategorizerOptions = CategorizerOptions(),
+        scope: TuningScope = .all,
+        blocks: ScheduleBlocks = .meals
+    ) {
         self.caps = caps
         self.options = options
+        self.scope = scope
+        self.blocks = blocks
     }
 
     public func run(inputs: TuningInputs) throws -> ChainedTuningResult {
@@ -63,13 +74,14 @@ public struct ChainedTuner: Sendable {
         var evolving = activeHistorical
         var settingsChanges: [Date] = []
 
-        let sensitivityTuningEntries = SensitivityTuner.tuningEntries(for: pumpProfile.sensitivitySchedule)
+        let sensitivityTuningEntries = SuggestedSchedule.tuningEntries(for: pumpProfile.sensitivitySchedule, blocks: blocks)
+        let carbRatioTuningEntries = SuggestedSchedule.tuningEntries(for: pumpProfile.carbRatioSchedule, blocks: blocks)
         let freshEpoch = Epoch(
             sensitivityEntryCount: sensitivityTuningEntries.count,
-            carbRatioEntryCount: pumpProfile.carbRatioSchedule.entries.count
+            carbRatioEntryCount: carbRatioTuningEntries.count
         )
         var epoch = freshEpoch
-        let tuner = LoopTuner(caps: caps, options: options)
+        let tuner = LoopTuner(caps: caps, options: options, scope: scope, blocks: blocks)
 
         var excludedOverrideSamples = 0
 
@@ -108,7 +120,7 @@ public struct ChainedTuner: Sendable {
                 let output = try tuner.tune(
                     deviations: deviations,
                     carbs: inputs.eligibleCarbs(from: segment.interval.start, to: segment.interval.end),
-                    attributionCarbs: replayed.retainedCarbs,
+                    doses: replayed.retainedDoses,
                     currentProfile: evolving,
                     pumpProfile: pumpProfile,
                     analysisStart: segment.interval.start,
@@ -183,7 +195,7 @@ public struct ChainedTuner: Sendable {
                         daysMissing: totalWindows
                     )
                 },
-                carbRatioSchedule: pumpProfile.carbRatioSchedule.entries.map {
+                carbRatioSchedule: carbRatioTuningEntries.map {
                     ScheduleTuningOutput(
                         secondsSinceMidnight: $0.secondsSinceMidnight,
                         tunedValue: $0.value,
@@ -205,6 +217,10 @@ public struct ChainedTuner: Sendable {
                 excludedOverrideSamples: excludedOverrideSamples
             )
         }
+
+        // Settings outside the scope are what is in Loop now, even if the
+        // chain started from an older applied profile.
+        final = final.holding(outside: scope, at: pumpProfile)
 
         // Present accumulated coverage on the final output. An hour counts as
         // untuned overall only if it was missing on every window of the epoch.

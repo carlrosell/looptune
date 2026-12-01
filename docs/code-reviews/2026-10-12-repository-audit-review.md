@@ -207,8 +207,8 @@ descriptions, and nested errors. Verified on 2026-10-13 against `main` at
 b100df2: `swift test`, `python3 tools/docs_check.py`, the workflow tool tests,
 and `swift build -c release` passed. The original evidence below is unchanged.
 
-[Sources/LoopTuneApp/TuningViewModel.swift:161](../../Sources/LoopTuneApp/TuningViewModel.swift#L161) formats unknown errors using
-`String(describing:)`, and [Sources/LoopTuneApp/SidebarView.swift:46](../../Sources/LoopTuneApp/SidebarView.swift#L46) displays the result. A refused
+[Sources/LoopTuneApp/TuningViewModel.swift:161](https://github.com/carlrosell/looptune/blob/e14a57c5f92038ce9edbc65ac3c8f070bf642356/Sources/LoopTuneApp/TuningViewModel.swift#L161) formats unknown errors using
+`String(describing:)`, and [Sources/LoopTuneApp/SidebarView.swift:46](https://github.com/carlrosell/looptune/blob/e14a57c5f92038ce9edbc65ac3c8f070bf642356/Sources/LoopTuneApp/SidebarView.swift#L46) displays the result. A refused
 local connection through the real client returned an error description
 containing the synthetic token from the failing URL. Use controlled messages
 for network errors and redact credential-bearing URLs in diagnostics. Verify
@@ -585,7 +585,7 @@ against `main` at 9448dfb with the other wave-3 changes landed in the same
 order: `swift test`, `python3 tools/docs_check.py`, the workflow tool tests, and
 `swift build -c release` passed. The original evidence below is unchanged.
 
-[Sources/LoopTuneApp/TuningViewModel.swift:94](../../Sources/LoopTuneApp/TuningViewModel.swift#L94) captures the request URL, token,
+[Sources/LoopTuneApp/TuningViewModel.swift:94](https://github.com/carlrosell/looptune/blob/e14a57c5f92038ce9edbc65ac3c8f070bf642356/Sources/LoopTuneApp/TuningViewModel.swift#L94) captures the request URL, token,
 and configuration, but completion calls `persistSettings` at line 123 using
 the live form fields at lines 76 to 84. The sidebar leaves those controls
 editable during analysis. A controlled execution of the actual view-model

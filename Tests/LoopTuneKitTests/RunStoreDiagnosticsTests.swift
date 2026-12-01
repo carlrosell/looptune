@@ -243,6 +243,9 @@ struct DiagnosticsBuilderTests {
         #expect(summaries.reduce(0) { $0 + $1.carbCount } == 1)
         // Flat 120 mg/dL → 100% in range.
         #expect(summaries.first?.timeInRangePercent == 100)
+        // A tighter 4.0–6.0 mmol/L range (72–108 mg/dL) leaves 120 outside.
+        let tight = DiagnosticsBuilder.daySummaries(inputs: inputs, timeZone: profile.timeZone, inRange: 72...108)
+        #expect(tight.allSatisfy { $0.timeInRangePercent == 0 })
     }
 
     @Test("build produces before/after deviation stats and per-hour rows")

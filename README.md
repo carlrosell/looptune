@@ -49,18 +49,27 @@ analyzed. Per-hour **"days missing"** counts show how much real data sits
 behind each basal hour. Profile changes take effect at their exact timestamps,
 and periods where an override changes insulin needs are excluded and reported.
 ISF and carb ratio are tuned independently for every time block already
-configured in Loop. When Loop has one all-day ISF, LoopTune suggests four
-six-hour ISF blocks instead. A basal hour or block without enough evidence of
-its own gets no recommendation: LoopTune shows your pump value and a value
-interpolated from the nearest blocks with evidence, marks it as insufficient
-data in the app, report, JSON and Loop schedule, and leaves the choice to you
+configured in Loop. When Loop has one all-day value for either setting,
+LoopTune suggests the same time blocks for both, set with **Blocks** in the
+person's settings (CLI: `--blocks meals|six-hours|6,10,14`) as any number of start
+hours. The default is meal blocks 06–10, 10–14 and 14–06. A block that crosses
+midnight is entered in Loop at 00:00 and at its own start, with one value.
+A basal hour or block without enough evidence of its own gets no
+recommendation: LoopTune shows your pump value and a value interpolated from
+the nearest blocks with evidence, marks it as insufficient data in the app,
+report, JSON and Loop schedule, and leaves the choice to you
 ([ADR 0011](adr/0011-insufficient-evidence-blocks.md)).
 Evidence is measured in CGM time, so one-minute and five-minute sensors carry
 the same weight, and the trailing glucose trend covers 20 minutes at any
 cadence. Evidence counts are five-minute intervals of CGM time. An analysis
 requires at least one hour of usable evidence. Within that analysis, each ISF
-block needs 50 minutes of usable ISF evidence. A carb-ratio block needs at least one eligible logged meal and has no
-separate duration threshold.
+block needs 50 minutes of usable ISF evidence. A carb-ratio block needs at least
+one complete meal period: from a logged meal until its carbs are gone and most
+of the insulin has acted. As in oref0, the carb ratio compares the carbs with
+all insulin given in that period plus any correction still needed at the end,
+so insulin Loop adds while glucose stays high after a meal counts toward it.
+The app can also show each setting changed on its own (basal only, ISF only, or
+carb ratio only) next to the all-settings report.
 
 ## Validation status
 
@@ -124,16 +133,20 @@ including from `http` to `https`, fails until you enter its final address.
 swift run LoopTuneApp
 ```
 
-Enter your Nightscout URL, choose a window and insulin type, and click Analyze.
+The app starts in **People** (⇧⌘P): one entry per person, each with their
+Nightscout site, access token (kept in the Keychain), history length, insulin
+type, time blocks, glucose unit (mmol/L or mg/dL) and in-range limits (for
+example 4.0–8.0 mmol/L; they set the daily in-range % and the chart lines, not
+the suggestions). **New Person** (⌘N) or **⋯ ▸ Edit** opens the settings
+sheet; **Open** gives that person their own window with only their analyses,
+and the app reopens the last person on launch. Click Analyze there.
 The results view shows an hourly CGM percentile profile, time-of-day ISF and
 carb-ratio tables, a pump-vs-tuned basal chart, per-hour data coverage, and the
-full basal table with days-missing confidence. The window toolbar has an
-app-wide mg/dL ↔ mmol/L preference that defaults to your site's unit until you
-change it. The connection and analysis settings are locked while an analysis
-runs. After a successful run, the app remembers the URL, window, insulin type,
-and token that produced it. Your access token is stored per host and port in the
-login Keychain; paths, fragments, and pasted query tokens are stripped before the
-URL is remembered.
+full basal table with days-missing confidence. Every glucose value in a
+person's window uses the unit from their settings, which defaults to the usual
+unit for this Mac's region. Your access token is stored per host and port in the login Keychain;
+paths, fragments, and pasted query tokens are stripped before the URL is
+remembered.
 
 ## Development
 
@@ -143,7 +156,7 @@ URL is remembered.
   [workflow](docs/coordination.md) and run `python3 tools/status.py --no-local`
   for current task state. The [repository audit](docs/code-reviews/2026-10-12-repository-audit-review.md)
   links each finding to its remediation issue.
-- `swift build` / `swift test` (166 tests across 31 suites)
+- `swift build` / `swift test` (371 tests across 64 suites)
 - `LOOPTUNE_REDIRECT_STRESS=5000 swift test --filter RedirectStressTests/fakeSites`
   runs rounds of concurrent redirects through the real `URLSessionTransport`
   (#41). The suite is skipped unless the variable sets a round count. The

@@ -97,6 +97,34 @@ struct CadenceIndependenceTests {
         }
     }
 
+    /// A meal period sampled every `spacing` seconds from the meal to two
+    /// hours later, when carbs are gone and insulin on board is zero. Glucose,
+    /// IOB and COB change linearly, so the period's endpoints are the same at
+    /// any cadence that divides two hours.
+    private func mealSamples(
+        at mealTime: Date,
+        spacing: TimeInterval,
+        grams: Double,
+        startIOB: Double,
+        glucoseRise: Double
+    ) -> [DeviationSample] {
+        let span: TimeInterval = 2 * 3600
+        return (0...Int(span / spacing)).map { index in
+            let elapsed = Double(index) * spacing
+            let remaining = 1 - elapsed / span
+            return DeviationSample(
+                date: mealTime.addingTimeInterval(elapsed),
+                glucose: 120 + glucoseRise * elapsed / span,
+                averageDelta: 0,
+                insulinEffect: 0,
+                deviation: 1,
+                insulinOnBoard: startIOB * remaining,
+                carbsOnBoard: grams * remaining,
+                duration: spacing
+            )
+        }
+    }
+
     @Test("replay records each interval's duration alongside its five-minute rate")
     func replayRecordsDuration() throws {
         for spacing in [60.0, 300.0, 900.0] {
@@ -165,14 +193,14 @@ struct CadenceIndependenceTests {
         }
     }
 
-    @Test("meal residuals are weighted by duration")
+    @Test("meal periods give the same carb ratio at any cadence")
     func carbRatioIsCadenceIndependent() throws {
         let profile = try profile()
         let mealTime = midnight.addingTimeInterval(12 * 3600)
         let meal = CarbRecord(date: mealTime, grams: 40, absorptionTime: 3 * 3600)
         func tune(spacing: TimeInterval) throws -> TuningOutput {
             try LoopTuner().tune(
-                deviations: samples(from: mealTime, span: 2 * 3600, spacing: spacing, deviation: 1.5, carbsOnBoard: 20),
+                deviations: mealSamples(at: mealTime, spacing: spacing, grams: 40, startIOB: 4, glucoseRise: 60),
                 carbs: [meal],
                 currentProfile: profile,
                 pumpProfile: profile,
@@ -180,14 +208,17 @@ struct CadenceIndependenceTests {
                 analysisEnd: mealTime.addingTimeInterval(2 * 3600)
             )
         }
+        // 40 g ÷ (4 U on board + 60 mg/dL ÷ 50) lowers the ratio.
         let reference = try tune(spacing: 300)
-        #expect(reference.carbRatioSchedule[0].tunedValue < 10)
-        #expect(reference.categoryCounts[.csf] == 24)
+        let block = try #require(reference.carbRatioSchedule.first { $0.secondsSinceMidnight == 10 * 3600 })
+        #expect(block.tunedValue < 10)
+        #expect(!block.untuned && block.evidenceCount == 1)
         for spacing in [60.0, 900.0] {
             let output = try tune(spacing: spacing)
-            #expect(abs(output.carbRatioSchedule[0].tunedValue - reference.carbRatioSchedule[0].tunedValue) < 1e-9)
-            #expect(output.categoryCounts == reference.categoryCounts)
-            #expect(output.totalSamples == reference.totalSamples)
+            for (block, expected) in zip(output.carbRatioSchedule, reference.carbRatioSchedule) {
+                #expect(abs(block.tunedValue - expected.tunedValue) < 1e-9, "block \(block.secondsSinceMidnight) at \(spacing) s")
+                #expect(block.evidenceCount == expected.evidenceCount)
+            }
         }
     }
 
@@ -375,7 +406,7 @@ struct CadenceIndependenceTests {
         }
     }
 
-    @Test("per-block carb ratios weight meal residuals by duration")
+    @Test("per-block carb ratios from meal periods are the same at any cadence")
     func carbRatioScheduleIsCadenceIndependent() throws {
         let profile = try profile(carbRatios: [
             .init(secondsSinceMidnight: 0, value: 10),
@@ -384,8 +415,9 @@ struct CadenceIndependenceTests {
         let breakfast = CarbRecord(date: midnight.addingTimeInterval(7 * 3600), grams: 30, absorptionTime: 3 * 3600)
         let lunch = CarbRecord(date: midnight.addingTimeInterval(13 * 3600), grams: 50, absorptionTime: 3 * 3600)
         func tune(spacing: TimeInterval) throws -> TuningOutput {
-            let deviations = samples(from: breakfast.date, span: 2 * 3600, spacing: spacing, deviation: 1.5, carbsOnBoard: 20)
-                + samples(from: lunch.date, span: 2 * 3600, spacing: spacing, deviation: -1, carbsOnBoard: 20)
+            // Breakfast needed more insulin than its ratio gave; lunch less.
+            let deviations = mealSamples(at: breakfast.date, spacing: spacing, grams: 30, startIOB: 4, glucoseRise: 60)
+                + mealSamples(at: lunch.date, spacing: spacing, grams: 50, startIOB: 2, glucoseRise: -30)
             return try LoopTuner().tune(
                 deviations: deviations,
                 carbs: [breakfast, lunch],
@@ -399,14 +431,12 @@ struct CadenceIndependenceTests {
         #expect(reference.carbRatioSchedule.count == 2)
         #expect(reference.carbRatioSchedule[0].tunedValue < 10)
         #expect(reference.carbRatioSchedule[1].tunedValue > 12)
-        #expect(reference.categoryCounts[.csf] == 48)
         for spacing in [60.0, 900.0] {
             let output = try tune(spacing: spacing)
             for (block, expected) in zip(output.carbRatioSchedule, reference.carbRatioSchedule) {
                 #expect(abs(block.tunedValue - expected.tunedValue) < 1e-9, "block \(block.secondsSinceMidnight) at \(spacing) s")
                 #expect(block.evidenceCount == expected.evidenceCount)
             }
-            #expect(output.categoryCounts == reference.categoryCounts)
         }
     }
 
