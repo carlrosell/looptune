@@ -305,7 +305,8 @@ struct TunerTests {
             samples: samples,
             currentSchedule: schedule,
             pumpSchedule: schedule,
-            timeZone: utc
+            timeZone: utc,
+            blocks: .sixHours
         )
 
         #expect(result.map(\.secondsSinceMidnight) == [0, 6 * 3_600, 12 * 3_600, 18 * 3_600])
@@ -316,6 +317,20 @@ struct TunerTests {
         #expect(result.map(\.evidenceCount) == [10, 10, 9, 10])
         #expect(result.map(\.untuned) == [false, false, true, false])
         #expect(result.allSatisfy { $0.pumpValue == 50 })
+
+        // Meal blocks: 01:00 and 15:00 both fall in the 14–06 block, so five
+        // samples each add up to the ten a block needs.
+        let pooled = SensitivityTuner().tuneSchedule(
+            samples: entries(hour: 1, count: 5, deviation: 1) + entries(hour: 15, count: 5, deviation: 1),
+            currentSchedule: schedule,
+            pumpSchedule: schedule,
+            timeZone: utc,
+            blocks: .meals
+        )
+        #expect(pooled.map(\.secondsSinceMidnight) == [0, 6 * 3_600, 10 * 3_600, 14 * 3_600])
+        #expect(pooled.map(\.evidenceCount) == [10, 0, 0, 10])
+        #expect(pooled.map(\.untuned) == [false, true, true, false])
+        #expect(pooled[0].tunedValue == pooled[3].tunedValue && pooled[0].tunedValue < 50)
     }
 
     @Test("basal tuner raises prior hours when deviations are positive")
@@ -357,178 +372,203 @@ struct TunerTests {
         #expect(result.untuned.allSatisfy { $0 })
     }
 
-    @Test("carb ratio tuner lowers CR when carbs raise BG more than modeled")
-    func crLowersOnMealDeviations() {
-        let tuner = CarbRatioTuner()
-        // Positive residual deviations during absorption: carbs were under-modeled.
-        // csfReplay = 50/10 = 5; residual/g = 60/60 = 1 → csfTrue = 6 → CR = 50/6 ≈ 8.33.
-        let samples = (0..<12).map { CategorizedSample(sample: sample(Double($0) * 5, deviation: 5), category: .csf, scheduledBasal: 1, scheduledISF: 50, mealCarbs: 40) }
-        let newCR = tuner.tune(samples: samples, totalMealCarbs: 60, replayISF: 50, targetISF: 50, currentCR: 10, pumpCR: 10)
-        #expect(newCR < 10)
-        #expect(newCR >= 10 * 0.7)   // capped
+    // MARK: - Carb ratio (oref0 meal periods)
+
+    private static let crMidnight = Date(timeIntervalSince1970: 1_699_833_600)
+
+    private func crProfile(carbRatio: DailySchedule<Double>) throws -> TherapyProfile {
+        TherapyProfile(
+            basalSchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 1.0)]),
+            sensitivitySchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 50.0)]),
+            carbRatioSchedule: carbRatio,
+            targetSchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 100.0...110.0)]),
+            timeZone: TimeZone(identifier: "UTC")!,
+            glucoseUnit: .milligramsPerDeciliter
+        )
     }
 
-    @Test("carb ratio tuner raises CR when carbs raise BG less than modeled")
-    func crRaisesOnNegativeResidual() {
-        let tuner = CarbRatioTuner()
-        let samples = (0..<12).map { CategorizedSample(sample: sample(Double($0) * 5, deviation: -2), category: .csf, scheduledBasal: 1, scheduledISF: 50, mealCarbs: 40) }
-        let newCR = tuner.tune(samples: samples, totalMealCarbs: 60, replayISF: 50, targetISF: 50, currentCR: 10, pumpCR: 10)
-        #expect(newCR > 10)
+    /// Five-minute samples for one meal: carbs on board for `cobMinutes`,
+    /// then insulin on board above half the 1 U/h basal for `tailMinutes`,
+    /// then one sample that ends the period at `endGlucose`.
+    private func mealSamples(
+        startHour: Double,
+        cobMinutes: Int = 120,
+        tailMinutes: Int = 60,
+        startGlucose: Double = 100,
+        endGlucose: Double,
+        startIOB: Double = 0
+    ) -> [CategorizedSample] {
+        let start = Self.crMidnight.addingTimeInterval(startHour * 3600)
+        var samples: [CategorizedSample] = []
+        let steps = (cobMinutes + tailMinutes) / 5
+        for step in 0...steps {
+            let minute = step * 5
+            let isEnd = step == steps
+            samples.append(CategorizedSample(
+                sample: DeviationSample(
+                    date: start.addingTimeInterval(Double(minute * 60)),
+                    glucose: isEnd ? endGlucose : (step == 0 ? startGlucose : 150),
+                    averageDelta: 0,
+                    insulinEffect: -1,
+                    deviation: 0,
+                    insulinOnBoard: isEnd ? 0 : (step == 0 ? startIOB : 2),
+                    carbsOnBoard: minute < cobMinutes ? 20 : 0
+                ),
+                category: .csf,
+                scheduledBasal: 1,
+                scheduledISF: 50,
+                mealCarbs: 0
+            ))
+        }
+        return samples
     }
 
-    @Test("carb ratio tuner leaves CR unchanged with no meal data")
-    func crUnchangedWithoutMeals() {
-        let tuner = CarbRatioTuner()
-        #expect(tuner.tune(samples: [], totalMealCarbs: 0, replayISF: 50, targetISF: 50, currentCR: 10, pumpCR: 10) == 10)
+    @Test("meal periods run until carbs are gone and insulin on board is low")
+    func mealPeriodBoundaries() throws {
+        let samples = mealSamples(startHour: 8, endGlucose: 120).map(\.sample)
+        let basal = try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 1.0)])
+        let periods = CarbRatioTuner.mealPeriods(samples: samples, basalSchedule: basal, timeZone: TimeZone(identifier: "UTC")!)
+        #expect(periods.count == 1)
+        #expect(periods[0].start == Self.crMidnight.addingTimeInterval(8 * 3600))
+        #expect(periods[0].end == Self.crMidnight.addingTimeInterval(11 * 3600))
+        #expect(periods[0].startGlucose == 100)
+        #expect(periods[0].endGlucose == 120)
+
+        // Under an hour, or cut by a CGM gap, gives no period.
+        let short = mealSamples(startHour: 8, cobMinutes: 30, tailMinutes: 20, endGlucose: 120).map(\.sample)
+        #expect(CarbRatioTuner.mealPeriods(samples: short, basalSchedule: basal, timeZone: TimeZone(identifier: "UTC")!).isEmpty)
+        var gapped = samples
+        gapped.removeSubrange(20..<30)
+        #expect(CarbRatioTuner.mealPeriods(samples: gapped, basalSchedule: basal, timeZone: TimeZone(identifier: "UTC")!).isEmpty)
     }
 
-    @Test("carb-ratio residuals stay with the time block active at the meal")
+    @Test("net insulin counts boluses and temp basals against the schedule")
+    func netInsulinAgainstSchedule() throws {
+        let start = Self.crMidnight
+        let basal = try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 1.0)])
+        let doses = [
+            DoseRecord(kind: .bolus(units: 3), startDate: start.addingTimeInterval(600), endDate: start.addingTimeInterval(600)),
+            DoseRecord(kind: .tempBasal(unitsPerHour: 3), startDate: start.addingTimeInterval(3600), endDate: start.addingTimeInterval(7200)),
+            DoseRecord(kind: .suspend, startDate: start.addingTimeInterval(7200), endDate: start.addingTimeInterval(9000)),
+            // Outside the period: ignored.
+            DoseRecord(kind: .bolus(units: 9), startDate: start.addingTimeInterval(-60), endDate: start.addingTimeInterval(-60)),
+        ]
+        let units = CarbRatioTuner.netInsulin(
+            doses: doses, from: start, to: start.addingTimeInterval(4 * 3600),
+            basalSchedule: basal, timeZone: TimeZone(identifier: "UTC")!
+        )
+        // 3 U bolus + 1 h at +2 U/h − 0.5 h suspended at 1 U/h.
+        #expect(abs(units - 4.5) < 1e-9)
+    }
+
+    @Test("ending above the starting glucose lowers the carb ratio, ending below raises it")
+    func carbRatioFollowsMealOutcome() throws {
+        let carbRatio = try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 10.0)])
+        let profile = try crProfile(carbRatio: carbRatio)
+        let meal = CarbRecord(date: Self.crMidnight.addingTimeInterval(8 * 3600 - 300), grams: 50)
+        // The pump ratio's 5 U bolus.
+        let bolus = DoseRecord(kind: .bolus(units: 5), startDate: meal.date, endDate: meal.date)
+
+        func tune(endGlucose: Double) -> ScheduleTuningOutput {
+            CarbRatioTuner().tuneSchedule(
+                samples: mealSamples(startHour: 8, endGlucose: endGlucose, startIOB: 5),
+                eligibleCarbs: [meal],
+                doses: [bolus],
+                currentProfile: profile,
+                pumpSchedule: carbRatio
+            )[1]
+        }
+
+        // Back where it started: 50 g / 5 U, unchanged.
+        #expect(tune(endGlucose: 100).tunedValue == 10)
+        // 100 mg/dL higher at the end needed 2 U more: 50 / 7 ≈ 7.1 → capped
+        // at 0.7 × 10, then a 20% step.
+        let high = tune(endGlucose: 200)
+        #expect(high.tunedValue < 10)
+        #expect(abs(high.tunedValue - (0.8 * 10 + 0.2 * 7.143)) < 0.01)
+        #expect(high.evidenceCount == 1)
+        // 50 mg/dL lower needed 1 U less: 50 / 4 = 12.5 → capped at 12.
+        #expect(tune(endGlucose: 50).tunedValue > 10)
+    }
+
+    @Test("carb ratio blocks use the time of the period's first meal")
     func carbRatioScheduleByMealTime() throws {
-        let utc = TimeZone(identifier: "UTC")!
-        let midnight = Date(timeIntervalSince1970: 1_699_833_600)
         let carbRatio = try DailySchedule(entries: [
             .init(secondsSinceMidnight: 0, value: 10.0),
             .init(secondsSinceMidnight: 12 * 3600, value: 12.0),
         ])
-        let profile = TherapyProfile(
-            basalSchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 1.0)]),
-            sensitivitySchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 50.0)]),
-            carbRatioSchedule: carbRatio,
-            targetSchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 100.0...110.0)]),
-            timeZone: utc,
-            glucoseUnit: .milligramsPerDeciliter
-        )
-        let breakfast = CarbRecord(date: midnight.addingTimeInterval(8 * 3600), grams: 40)
-        let dinner = CarbRecord(date: midnight.addingTimeInterval(18 * 3600), grams: 60)
-        let preWindowMeal = CarbRecord(date: midnight.addingTimeInterval(3 * 3600), grams: 30)
-
-        func csf(hour: Int, deviation: Double) -> CategorizedSample {
-            let datum = DeviationSample(
-                date: midnight.addingTimeInterval(Double(hour * 3600)),
-                glucose: 150,
-                averageDelta: 0,
-                insulinEffect: -1,
-                deviation: deviation,
-                insulinOnBoard: 2,
-                carbsOnBoard: 20
-            )
-            return CategorizedSample(
-                sample: datum,
-                category: .csf,
-                scheduledBasal: 1,
-                scheduledISF: 50,
-                mealCarbs: 20
-            )
-        }
-
+        let profile = try crProfile(carbRatio: carbRatio)
+        let breakfast = CarbRecord(date: Self.crMidnight.addingTimeInterval(8 * 3600), grams: 50)
+        let dinner = CarbRecord(date: Self.crMidnight.addingTimeInterval(18 * 3600), grams: 60)
         let result = CarbRatioTuner().tuneSchedule(
-            // Breakfast is still absorbing after the noon CR boundary.
-            samples: [csf(hour: 13, deviation: 20), csf(hour: 19, deviation: -20)],
+            samples: mealSamples(startHour: 8, endGlucose: 200) + mealSamples(startHour: 18, endGlucose: 100),
             eligibleCarbs: [breakfast, dinner],
-            attributionCarbs: [breakfast, dinner],
+            doses: [
+                DoseRecord(kind: .bolus(units: 5), startDate: breakfast.date, endDate: breakfast.date),
+                DoseRecord(kind: .bolus(units: 5), startDate: dinner.date, endDate: dinner.date),
+            ],
             currentProfile: profile,
-            pumpSchedule: carbRatio,
-            tunedSensitivity: [ScheduleTuningOutput(
-                secondsSinceMidnight: 0,
-                tunedValue: 50,
-                pumpValue: 50,
-                untuned: false
-            )]
+            pumpSchedule: carbRatio
         )
-
         #expect(result.map(\.secondsSinceMidnight) == [0, 12 * 3600])
         #expect(result[0].tunedValue < 10)
-        #expect(result[1].tunedValue > 12)
+        #expect(result[1].tunedValue == 12)
         #expect(result.map(\.evidenceCount) == [1, 1])
-        #expect(result.allSatisfy { !$0.untuned })
-
-        let resultWithPreMealResidual = CarbRatioTuner().tuneSchedule(
-            samples: [
-                csf(hour: 6, deviation: 1_000),
-                csf(hour: 13, deviation: 20),
-                csf(hour: 19, deviation: -20),
-            ],
-            eligibleCarbs: [breakfast, dinner],
-            attributionCarbs: [preWindowMeal, breakfast, dinner],
-            currentProfile: profile,
-            pumpSchedule: carbRatio,
-            tunedSensitivity: [ScheduleTuningOutput(
-                secondsSinceMidnight: 0,
-                tunedValue: 50,
-                pumpValue: 50,
-                untuned: false
-            )]
-        )
-        #expect(resultWithPreMealResidual[0].tunedValue == 10)
-        #expect(resultWithPreMealResidual[1] == result[1])
-        #expect(resultWithPreMealResidual.map(\.evidenceCount) == [1, 1])
-
-        let attributionOnlyMeal = CarbRecord(
-            date: midnight.addingTimeInterval(12 * 3600),
-            grams: 20
-        )
-        let resultAfterAttributionOnlyMeal = CarbRatioTuner().tuneSchedule(
-            samples: [csf(hour: 13, deviation: 1_000)],
-            eligibleCarbs: [breakfast],
-            attributionCarbs: [breakfast, attributionOnlyMeal],
-            currentProfile: profile,
-            pumpSchedule: carbRatio,
-            tunedSensitivity: [ScheduleTuningOutput(
-                secondsSinceMidnight: 0,
-                tunedValue: 50,
-                pumpValue: 50,
-                untuned: false
-            )]
-        )
-        #expect(resultAfterAttributionOnlyMeal[0].tunedValue == 10)
-        #expect(resultAfterAttributionOnlyMeal[0].evidenceCount == 1)
-        #expect(resultAfterAttributionOnlyMeal[1].evidenceCount == 0)
     }
 
-    @Test("empty tuned sensitivity is handled safely during carb-ratio tuning")
-    func carbRatioScheduleWithEmptySensitivity() throws {
-        let utc = TimeZone(identifier: "UTC")!
-        let midnight = Date(timeIntervalSince1970: 1_699_833_600)
-        let carbRatio = try DailySchedule(entries: [
-            .init(secondsSinceMidnight: 0, value: 10.0),
-            .init(secondsSinceMidnight: 12 * 3_600, value: 12.0),
-        ])
-        let profile = TherapyProfile(
-            basalSchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 1.0)]),
-            sensitivitySchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 50.0)]),
-            carbRatioSchedule: carbRatio,
-            targetSchedule: try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 100.0...110.0)]),
-            timeZone: utc,
-            glucoseUnit: .milligramsPerDeciliter
-        )
-        let meal = CarbRecord(date: midnight.addingTimeInterval(8 * 3_600), grams: 40)
-        let sample = CategorizedSample(
-            sample: DeviationSample(
-                date: midnight.addingTimeInterval(9 * 3_600),
-                glucose: 150,
-                averageDelta: 0,
-                insulinEffect: -1,
-                deviation: 20,
-                insulinOnBoard: 2,
-                carbsOnBoard: 20
-            ),
-            category: .csf,
-            scheduledBasal: 1,
-            scheduledISF: 50,
-            mealCarbs: 20
-        )
-
+    @Test("carb ratio stays unchanged without a complete meal period")
+    func carbRatioUnchangedWithoutMeals() throws {
+        let carbRatio = try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 10.0)])
         let result = CarbRatioTuner().tuneSchedule(
-            samples: [sample],
-            eligibleCarbs: [meal],
-            attributionCarbs: [meal],
-            currentProfile: profile,
-            pumpSchedule: carbRatio,
-            tunedSensitivity: []
+            samples: [],
+            eligibleCarbs: [CarbRecord(date: Self.crMidnight, grams: 40)],
+            doses: [],
+            currentProfile: try crProfile(carbRatio: carbRatio),
+            pumpSchedule: carbRatio
         )
+        #expect(result.count == ScheduleBlocks.meals.offsets.count)
+        #expect(result.allSatisfy { $0.untuned && $0.tunedValue == 10 })
+    }
 
-        #expect(result.map(\.tunedValue) == [10, 12])
-        #expect(result.allSatisfy { $0.untuned })
+    @Test("custom blocks are sorted, deduplicated and wrap past midnight")
+    func scheduleBlocksLayout() throws {
+        let meals = ScheduleBlocks(startHours: [14, 6, 10, 6, 25])
+        #expect(meals == .meals)
+        #expect(meals.offsets == [0, 6 * 3600, 10 * 3600, 14 * 3600])
+        #expect(meals.blockIndices == [3, 1, 2, 3])
+        #expect(ScheduleBlocks.every(8).offsets == [0, 8 * 3600, 16 * 3600])
+        #expect(ScheduleBlocks.every(8).blockIndices == [0, 1, 2])
+        #expect(ScheduleBlocks(startHours: []).offsets == [0])
+        #expect(ScheduleBlocks(startHours: [7]).offsets == [0])
+        #expect(ScheduleBlocks(parsing: "6, 10,14") == .meals)
+        #expect(ScheduleBlocks(parsing: "six-hours") == .sixHours)
+        #expect(ScheduleBlocks(parsing: "6,x") == nil)
+        #expect(ScheduleBlocks(parsing: "24") == nil)
+        #expect(ScheduleBlocks(parsing: ScheduleBlocks.meals.description) == .meals)
+    }
+
+    @Test("all-day carb ratio gets breakfast, lunch and rest-of-day blocks")
+    func flatCarbRatioMealBlocks() throws {
+        let carbRatio = try DailySchedule(entries: [.init(secondsSinceMidnight: 0, value: 10.0)])
+        let breakfast = CarbRecord(date: Self.crMidnight.addingTimeInterval(7 * 3600), grams: 50)
+        let dinner = CarbRecord(date: Self.crMidnight.addingTimeInterval(18 * 3600), grams: 50)
+        let result = CarbRatioTuner().tuneSchedule(
+            samples: mealSamples(startHour: 7, endGlucose: 200) + mealSamples(startHour: 18, endGlucose: 100),
+            eligibleCarbs: [breakfast, dinner],
+            doses: [
+                DoseRecord(kind: .bolus(units: 5), startDate: breakfast.date, endDate: breakfast.date),
+                DoseRecord(kind: .bolus(units: 5), startDate: dinner.date, endDate: dinner.date),
+            ],
+            currentProfile: try crProfile(carbRatio: carbRatio),
+            pumpSchedule: carbRatio
+        )
+        #expect(result.map(\.secondsSinceMidnight) == [0, 6 * 3600, 10 * 3600, 14 * 3600])
+        #expect(result[1].tunedValue < 10)
+        #expect(result[2].untuned && result[2].tunedValue == 10)
+        // Dinner at 18:00 tunes the 14–06 block, entered at both 00:00 and 14:00.
+        for entry in [result[0], result[3]] {
+            #expect(entry.tunedValue == 10 && entry.evidenceCount == 1 && !entry.untuned)
+        }
     }
 }
 

@@ -191,10 +191,21 @@ public struct TuningOutput: Sendable, Equatable {
 public struct LoopTuner: Sendable {
     let caps: TuningCaps
     let options: CategorizerOptions
+    /// Settings outside the scope keep `currentProfile`'s values.
+    let scope: TuningScope
+    /// Time blocks suggested for an all-day ISF or carb ratio.
+    let blocks: ScheduleBlocks
 
-    public init(caps: TuningCaps = TuningCaps(), options: CategorizerOptions = CategorizerOptions()) {
+    public init(
+        caps: TuningCaps = TuningCaps(),
+        options: CategorizerOptions = CategorizerOptions(),
+        scope: TuningScope = .all,
+        blocks: ScheduleBlocks = .meals
+    ) {
         self.caps = caps
         self.options = options
+        self.scope = scope
+        self.blocks = blocks
     }
 
     /// Tune against a single window.
@@ -203,12 +214,11 @@ public struct LoopTuner: Sendable {
     ///   - currentProfile: the profile to adjust (equals `pumpProfile` on a
     ///     fresh run; the evolving profile when chaining days).
     ///   - pumpProfile: the fixed pump baseline used for all safety caps.
-    ///   - attributionCarbs: meals that may explain residuals, including the
-    ///     pre-window lookback. Only `carbs` contribute grams or evidence.
+    ///   - doses: insulin delivered, for the carb ratio's meal periods.
     public func tune(
         deviations: [DeviationSample],
         carbs: [CarbRecord],
-        attributionCarbs: [CarbRecord]? = nil,
+        doses: [DoseRecord] = [],
         currentProfile: TherapyProfile,
         pumpProfile: TherapyProfile,
         analysisStart: Date,
@@ -219,15 +229,15 @@ public struct LoopTuner: Sendable {
 
         let currentISF = currentProfile.sensitivitySchedule.timeWeightedAverage()
 
-        // ISF first. Each pump-configured time block is tuned independently.
-        // A flat pump profile gets conservative six-hour suggestion blocks.
-        // CR tuning then consumes the resulting ISF schedule.
+        // Each pump-configured time block is tuned independently. A flat pump
+        // profile gets the chosen suggestion blocks.
         let isfTuner = SensitivityTuner(caps: caps)
         let sensitivitySchedule = isfTuner.tuneSchedule(
             samples: categorized,
             currentSchedule: currentProfile.sensitivitySchedule,
             pumpSchedule: pumpProfile.sensitivitySchedule,
-            timeZone: currentProfile.timeZone
+            timeZone: currentProfile.timeZone,
+            blocks: blocks
         )
 
         let basalTuner = BasalTuner(timeZone: currentProfile.timeZone, caps: caps)
@@ -240,13 +250,15 @@ public struct LoopTuner: Sendable {
 
         let mealCarbs = carbs.filter { $0.date >= analysisStart && $0.date <= analysisEnd }
         let crTuner = CarbRatioTuner(caps: caps)
+        // A flat carb-ratio profile receives the same suggestion blocks as
+        // ISF. Existing schedules retain their configured times.
         let carbRatioSchedule = crTuner.tuneSchedule(
             samples: categorized,
             eligibleCarbs: mealCarbs,
-            attributionCarbs: attributionCarbs ?? carbs,
+            doses: doses,
             currentProfile: currentProfile,
             pumpSchedule: pumpProfile.carbRatioSchedule,
-            tunedSensitivity: sensitivitySchedule
+            blocks: blocks
         )
 
         var counts: [DeviationCategory: Int] = [:]
@@ -261,6 +273,6 @@ public struct LoopTuner: Sendable {
             categoryCounts: counts,
             totalSamples: categorized.count,
             basalSampleCountByHour: basalResult.sampleCounts
-        )
+        ).holding(outside: scope, at: currentProfile)
     }
 }

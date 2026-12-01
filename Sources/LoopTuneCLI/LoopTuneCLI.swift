@@ -49,6 +49,9 @@ struct Tune: AsyncParsableCommand {
     @Option(name: .long, help: "Insulin type: novolog, humalog, apidra, fiasp, lyumjev, afrezza.")
     var insulin: String = "novolog"
 
+    @Option(name: .long, help: "Blocks for an all-day ISF or carb ratio: meals (06-10, 10-14, 14-06), six-hours, or start hours such as 6,10,14,18.")
+    var blocks: String = "meals"
+
     @Option(name: .long, help: "Display units: auto (site default), mgdl, or mmol.")
     var units: String = "auto"
 
@@ -73,7 +76,10 @@ struct Tune: AsyncParsableCommand {
         guard basalIncrement.isFinite, basalIncrement > 0, basalIncrement <= 1 else {
             throw ValidationError("basal-increment must be between 0 and 1 U/hr")
         }
-        let config = TuningConfiguration(days: days, insulinType: insulinType)
+        guard let scheduleBlocks = ScheduleBlocks(parsing: blocks) else {
+            throw ValidationError("blocks must be meals, six-hours, or start hours 0-23 such as 6,10,14")
+        }
+        let config = TuningConfiguration(days: days, insulinType: insulinType, scheduleBlocks: scheduleBlocks)
         let cache: DayCache? = noCache ? nil : DayCache()
         let recommendation = try await TuningPipeline().run(client: client, configuration: config, endingAt: Date(), cache: cache)
 

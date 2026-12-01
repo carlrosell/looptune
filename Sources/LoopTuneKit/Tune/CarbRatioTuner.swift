@@ -1,25 +1,51 @@
 import Foundation
 
-/// Tunes a single carb ratio from carb-absorption (CSF) deviations.
+/// One meal period in oref0's carb-ratio sense: from the first sample with
+/// carbs on board until carbs are gone **and** net insulin on board has fallen
+/// below half the scheduled basal rate. Meals that stack inside it are
+/// treated together.
+public struct MealPeriod: Sendable, Equatable {
+    public var start: Date
+    public var end: Date
+    /// Glucose at the start and end (mg/dL).
+    public var startGlucose: Double
+    public var endGlucose: Double
+    /// Net insulin on board at the start (U, relative to scheduled basal).
+    public var startInsulinOnBoard: Double
+
+    public init(start: Date, end: Date, startGlucose: Double, endGlucose: Double, startInsulinOnBoard: Double) {
+        self.start = start
+        self.end = end
+        self.startGlucose = startGlucose
+        self.endGlucose = endGlucose
+        self.startInsulinOnBoard = startInsulinOnBoard
+    }
+}
+
+/// Tunes the carb ratio from whole meal periods, following oref0 autotune
+/// (`autotune-prep/categorize.js` CR periods, `autotune/index.js` totalCR).
 ///
-/// This adapts oref0's CSF logic to Loop-native deviations. In oref0 the
-/// deviation during a meal *is* the carb impact. In LoopTune the replay already
-/// subtracts the modeled carb effect, so a CSF-categorized deviation is the
-/// carb-model *residual*. Working in carb-sensitivity space:
-///
-/// - the replay modeled carbs with `CSF_replay = replayISF / currentCR`,
-/// - the summed residual per gram reveals the true value:
-///   `CSF_true = CSF_replay + Σdeviation / Σcarbs`,
-/// - and the new ratio expresses that against the (possibly retuned) ISF:
-///   `CR = targetISF / CSF_true`.
-///
-/// A positive net residual (carbs raised BG more than modeled) lowers CR; a
-/// negative residual raises it.
+/// For each period the insulin the meal actually needed is
+/// `IOB at start + net insulin delivered + (end BG − start BG) ÷ ISF`:
+/// everything Loop gave, plus whatever would still have been needed to bring
+/// glucose back to where it started. The full ratio is
+/// `Σ carbs ÷ Σ needed insulin`. If glucose stays high for hours and Loop has
+/// to add insulin after the meal bolus, that extra insulin counts, so the
+/// ratio moves down. It uses the ISF that was replayed, not a tuned one, so
+/// it does not move just because the ISF suggestion moves.
 public struct CarbRatioTuner: Sendable {
     let caps: TuningCaps
     /// Loop guardrail bounds for CR (g/U): absolute 2…150.
     let absoluteMinCR: Double
     let absoluteMaxCR: Double
+
+    /// oref0 ignores periods shorter than an hour.
+    static let minimumPeriod: TimeInterval = 3600
+    /// A carb entry belongs to a period that starts up to this long after it
+    /// (the first replay interval with carbs on board follows the entry).
+    static let entryLead: TimeInterval = 15 * 60
+    /// A CGM gap longer than this ends an open period without a result.
+    static let maximumGap: TimeInterval = 20 * 60
 
     public init(caps: TuningCaps = TuningCaps(), absoluteMinCR: Double = 2, absoluteMaxCR: Double = 150) {
         self.caps = caps
@@ -27,72 +53,84 @@ public struct CarbRatioTuner: Sendable {
         self.absoluteMaxCR = absoluteMaxCR
     }
 
-    struct Result: Sendable, Equatable {
-        var value: Double
-        var untuned: Bool
+    /// Split replay samples into meal periods. A period still open at the end
+    /// of the samples, or interrupted by a gap, has no end glucose and is
+    /// dropped, as are periods shorter than an hour.
+    public static func mealPeriods(
+        samples: [DeviationSample],
+        basalSchedule: DailySchedule<Double>,
+        timeZone: TimeZone
+    ) -> [MealPeriod] {
+        var periods: [MealPeriod] = []
+        var open: DeviationSample?
+        var previous: DeviationSample?
+        for sample in samples.sorted(by: { $0.date < $1.date }) {
+            if let previous, sample.date.timeIntervalSince(previous.date) > maximumGap {
+                open = nil
+            }
+            previous = sample
+            guard sample.carbsOnBoard > 0 || open != nil else { continue }
+            guard let start = open else {
+                open = sample
+                continue
+            }
+            let basal = basalSchedule.value(at: sample.date, timeZone: timeZone)
+            if sample.carbsOnBoard > 0 || sample.insulinOnBoard > basal / 2 { continue }
+            if sample.date.timeIntervalSince(start.date) >= minimumPeriod {
+                periods.append(MealPeriod(
+                    start: start.date,
+                    end: sample.date,
+                    startGlucose: start.glucose,
+                    endGlucose: sample.glucose,
+                    startInsulinOnBoard: start.insulinOnBoard
+                ))
+            }
+            open = nil
+        }
+        return periods
     }
 
-    /// - Parameters:
-    ///   - samples: categorized deviations (only `.csf` are used).
-    ///   - totalMealCarbs: total grams of carbs eaten in the analysis window.
-    ///   - replayISF: the ISF the replay used to model the carb effect (the
-    ///     pre-tuning ISF).
-    ///   - targetISF: the tuned ISF the new CR is expressed against.
-    ///   - currentCR / pumpCR: current and pump carb ratios (g/U).
-    public func tune(
-        samples: [CategorizedSample],
-        totalMealCarbs: Double,
-        replayISF: Double,
-        targetISF: Double,
-        currentCR: Double,
-        pumpCR: Double
+    /// Insulin delivered in `[start, end)` beyond the scheduled basal (U):
+    /// boluses, plus temp basals and suspends netted against the schedule.
+    public static func netInsulin(
+        doses: [DoseRecord],
+        from start: Date,
+        to end: Date,
+        basalSchedule: DailySchedule<Double>,
+        timeZone: TimeZone
     ) -> Double {
-        let mealDeviations = samples
-            .filter { $0.category == .csf }
-            .reduce(0.0) { $0 + $1.sample.deviation }
-
-        return tuneWithEvidence(
-            mealDeviations: mealDeviations,
-            totalMealCarbs: totalMealCarbs,
-            replayISF: replayISF,
-            targetISF: targetISF,
-            currentCR: currentCR,
-            pumpCR: pumpCR
-        ).value
+        var units = 0.0
+        for dose in doses {
+            switch dose.kind {
+            case .bolus(let amount):
+                if dose.startDate >= start && dose.startDate < end { units += amount }
+            case .tempBasal, .suspend:
+                let segmentStart = max(dose.startDate, start)
+                let segmentEnd = min(dose.endDate, end)
+                guard segmentEnd > segmentStart else { continue }
+                var rate = 0.0
+                if case .tempBasal(let unitsPerHour) = dose.kind { rate = unitsPerHour }
+                for block in basalSchedule.expand(from: segmentStart, to: segmentEnd, timeZone: timeZone) {
+                    units += (rate - block.value) * block.endDate.timeIntervalSince(block.startDate) / 3600
+                }
+            }
+        }
+        return units
     }
 
-    func tuneWithEvidence(
-        mealDeviations: Double,
-        totalMealCarbs: Double,
-        replayISF: Double,
-        targetISF: Double,
-        currentCR: Double,
-        pumpCR: Double
-    ) -> Result {
+    /// Insulin the period needed: IOB at start + net delivered + the
+    /// correction still needed (or excess given) at the end.
+    static func neededInsulin(for period: MealPeriod, netDelivered: Double, isf: Double) -> Double {
+        period.startInsulinOnBoard + netDelivered + (period.endGlucose - period.startGlucose) / isf
+    }
 
-        guard totalMealCarbs.isFinite, totalMealCarbs > 0,
-              replayISF.isFinite, replayISF > 0,
-              targetISF.isFinite, targetISF > 0,
-              currentCR.isFinite, currentCR > 0,
-              pumpCR.isFinite, pumpCR > 0,
-              mealDeviations.isFinite else {
-            return Result(value: currentCR, untuned: true)
-        }
-
-        let csfReplay = replayISF / currentCR
-        let csfTrue = csfReplay + mealDeviations / totalMealCarbs
-        guard csfTrue.isFinite, csfTrue > 0 else {
-            return Result(value: currentCR, untuned: true)
-        }
-
-        let fullNewCR = targetISF / csfTrue
-
+    /// oref0's safety cap (0.7×–1.2× pump, inside Loop's absolute bounds) and
+    /// 20% step from the current ratio.
+    func stepped(fullNewCR: Double, currentCR: Double, pumpCR: Double) -> Double {
         let minCR = max(absoluteMinCR, pumpCR * caps.autotuneMin)
         let maxCR = min(absoluteMaxCR, pumpCR * caps.autotuneMax)
         let cappedFull = TuningMath.clamp(fullNewCR, minCR, maxCR)
-
         let newCR = (1 - caps.stepFraction) * currentCR + caps.stepFraction * cappedFull
-        let value = (TuningMath.clamp(newCR, minCR, maxCR) * 1000).rounded() / 1000
-        return Result(value: value, untuned: false)
+        return (TuningMath.clamp(newCR, minCR, maxCR) * 1000).rounded() / 1000
     }
 }

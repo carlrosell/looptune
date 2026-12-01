@@ -35,15 +35,26 @@ public struct ChainedTuningResult: Sendable, Equatable {
 public struct ChainedTuner: Sendable {
     let caps: TuningCaps
     let options: CategorizerOptions
+    /// Settings outside the scope stay at the applied (then pump) values.
+    let scope: TuningScope
+    /// Time blocks suggested for an all-day ISF or carb ratio.
+    let blocks: ScheduleBlocks
 
     /// Local hour at which one tuning day ends and the next begins.
     public static let dayBoundaryHour = 4
     /// Minimum deviation samples for a window to count as tuned (1 hour).
     static let minimumSamplesPerDay = 12
 
-    public init(caps: TuningCaps = TuningCaps(), options: CategorizerOptions = CategorizerOptions()) {
+    public init(
+        caps: TuningCaps = TuningCaps(),
+        options: CategorizerOptions = CategorizerOptions(),
+        scope: TuningScope = .all,
+        blocks: ScheduleBlocks = .meals
+    ) {
         self.caps = caps
         self.options = options
+        self.scope = scope
+        self.blocks = blocks
     }
 
     public func run(inputs: TuningInputs) throws -> ChainedTuningResult {
@@ -65,18 +76,19 @@ public struct ChainedTuner: Sendable {
 
         var daysMissing = [Int](repeating: 0, count: 24)
         var sampleCountByHour = [Int](repeating: 0, count: 24)
-        let sensitivityTuningEntries = SensitivityTuner.tuningEntries(for: pumpProfile.sensitivitySchedule)
+        let sensitivityTuningEntries = SuggestedSchedule.tuningEntries(for: pumpProfile.sensitivitySchedule, blocks: blocks)
+        let carbRatioTuningEntries = SuggestedSchedule.tuningEntries(for: pumpProfile.carbRatioSchedule, blocks: blocks)
         var sensitivityDaysMissing = [Int](repeating: 0, count: sensitivityTuningEntries.count)
-        var carbRatioDaysMissing = [Int](repeating: 0, count: pumpProfile.carbRatioSchedule.entries.count)
+        var carbRatioDaysMissing = [Int](repeating: 0, count: carbRatioTuningEntries.count)
         var sensitivityEvidence = [Int](repeating: 0, count: sensitivityTuningEntries.count)
-        var carbRatioEvidence = [Int](repeating: 0, count: pumpProfile.carbRatioSchedule.entries.count)
+        var carbRatioEvidence = [Int](repeating: 0, count: carbRatioTuningEntries.count)
         var mergedCategoryCounts: [DeviationCategory: Int] = [:]
         var totalSamples = 0
         var daysTuned = 0
         var dailyISF: [Double] = []
         var dailyCR: [Double] = []
         var lastOutput: TuningOutput?
-        let tuner = LoopTuner(caps: caps, options: options)
+        let tuner = LoopTuner(caps: caps, options: options, scope: scope, blocks: blocks)
         let replay = ReplayEngine()
 
         var excludedOverrideSamples = 0
@@ -129,7 +141,7 @@ public struct ChainedTuner: Sendable {
                 let output = try tuner.tune(
                     deviations: deviations,
                     carbs: inputs.eligibleCarbs(from: segment.start, to: segment.end),
-                    attributionCarbs: trimmed.carbs,
+                    doses: trimmed.doses,
                     currentProfile: evolving,
                     pumpProfile: pumpProfile,
                     analysisStart: segment.start,
@@ -201,7 +213,7 @@ public struct ChainedTuner: Sendable {
                         daysMissing: totalWindows
                     )
                 },
-                carbRatioSchedule: pumpProfile.carbRatioSchedule.entries.map {
+                carbRatioSchedule: carbRatioTuningEntries.map {
                     ScheduleTuningOutput(
                         secondsSinceMidnight: $0.secondsSinceMidnight,
                         tunedValue: $0.value,
@@ -223,6 +235,10 @@ public struct ChainedTuner: Sendable {
                 excludedOverrideSamples: excludedOverrideSamples
             )
         }
+
+        // Settings outside the scope are what is in Loop now, even if the
+        // chain started from an older applied profile.
+        final = final.holding(outside: scope, at: pumpProfile)
 
         // Present accumulated coverage on the final output. An hour counts as
         // untuned overall only if it was missing on every window.

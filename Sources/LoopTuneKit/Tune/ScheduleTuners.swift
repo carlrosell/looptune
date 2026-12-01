@@ -1,42 +1,119 @@
 import Foundation
 
-extension SensitivityTuner {
-    /// Six-hour boundaries used to suggest a time-of-day ISF schedule when the
-    /// pump currently has one all-day value. The blocks stay deliberately
-    /// coarse, and the normal per-block evidence minimum still applies.
-    static let suggestedFlatProfileOffsets = [0, 6 * 3_600, 12 * 3_600, 18 * 3_600]
+/// The time blocks LoopTune suggests when Loop has one all-day ISF or carb
+/// ratio, given as block start hours. The same blocks are used for both
+/// settings. Schedules that already have time blocks in Loop keep them.
+///
+/// Each block runs until the next start. The last block runs past midnight to
+/// the first start, so `[6, 10, 14]` means 06–10, 10–14 and 14–06. Loop
+/// schedules begin at 00:00, so a block that crosses midnight is entered
+/// twice, at 00:00 and at its own start, with one shared value.
+public struct ScheduleBlocks: Codable, Sendable, Hashable, CustomStringConvertible {
+    /// Start hours (0–23), sorted and unique; never empty.
+    public let startHours: [Int]
 
+    /// Hours outside 0–23 and duplicates are dropped; no hours means one
+    /// all-day block.
+    public init(startHours: [Int]) {
+        let valid = Set(startHours.filter { (0..<24).contains($0) }).sorted()
+        self.startHours = valid.isEmpty ? [0] : valid
+    }
+
+    /// Breakfast 06–10, lunch 10–14, and the rest of the day 14–06.
+    public static let meals = ScheduleBlocks(startHours: [6, 10, 14])
+    /// 00–06, 06–12, 12–18 and 18–24.
+    public static let sixHours = ScheduleBlocks(startHours: [0, 6, 12, 18])
+
+    /// Blocks starting every `hours` hours from midnight.
+    public static func every(_ hours: Int) -> ScheduleBlocks {
+        ScheduleBlocks(startHours: Array(stride(from: 0, to: 24, by: max(1, hours))))
+    }
+
+    /// Parses `meals`, `six-hours`, or start hours such as `6,10,14`.
+    public init?(parsing text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespaces).lowercased()
+        switch trimmed {
+        case "meals": self = .meals
+        case "six-hours", "sixhours": self = .sixHours
+        default:
+            let parts = trimmed.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            let hours = parts.compactMap { Int($0) }
+            guard !parts.isEmpty, hours.count == parts.count, hours.allSatisfy({ (0..<24).contains($0) }) else {
+                return nil
+            }
+            self.init(startHours: hours)
+        }
+    }
+
+    /// Start hours as `6,10,14`, readable by `init(parsing:)`.
+    public var description: String { startHours.map(String.init).joined(separator: ",") }
+
+    public var count: Int { startHours.count }
+
+    /// Whether the last block runs past midnight into a 00:00 entry.
+    public var crossesMidnight: Bool { count > 1 && startHours[0] != 0 }
+
+    /// Start of each Loop schedule entry (seconds since midnight).
+    public var offsets: [Int] {
+        guard count > 1 else { return [0] }
+        return (crossesMidnight ? [0] : []) + startHours.map { $0 * 3_600 }
+    }
+
+    /// For each entry, the block whose evidence it shares: the 00:00 entry of a
+    /// block that crosses midnight belongs to the last block.
+    var blockIndices: [Int] {
+        let entries = Array(offsets.indices)
+        guard crossesMidnight else { return entries }
+        return [entries.count - 1] + entries.dropFirst()
+    }
+}
+
+enum SuggestedSchedule {
+    /// Loop's own entries, or `blocks` when Loop has one all-day value.
     static func tuningEntries(
-        for pumpSchedule: DailySchedule<Double>
+        for pumpSchedule: DailySchedule<Double>,
+        blocks: ScheduleBlocks
     ) -> [DailySchedule<Double>.Entry] {
         guard pumpSchedule.entries.count == 1, let pumpValue = pumpSchedule.entries.first?.value else {
             return pumpSchedule.entries
         }
-        return suggestedFlatProfileOffsets.map {
+        return blocks.offsets.map {
             DailySchedule<Double>.Entry(secondsSinceMidnight: $0, value: pumpValue)
         }
     }
 
+    /// For each tuning entry, the block whose evidence it shares. Loop's own
+    /// blocks are always independent.
+    static func blockIndices(for pumpSchedule: DailySchedule<Double>, blocks: ScheduleBlocks) -> [Int] {
+        guard pumpSchedule.entries.count == 1 else { return Array(pumpSchedule.entries.indices) }
+        return blocks.blockIndices
+    }
+}
+
+extension SensitivityTuner {
     /// Tune each configured ISF block independently. For an all-day pump ISF,
-    /// propose four six-hour blocks so time-of-day differences remain visible
-    /// without producing a noisy hourly schedule.
+    /// propose `blocks` so time-of-day differences remain visible without
+    /// producing a noisy hourly schedule.
     func tuneSchedule(
         samples: [CategorizedSample],
         currentSchedule: DailySchedule<Double>,
         pumpSchedule: DailySchedule<Double>,
-        timeZone: TimeZone
+        timeZone: TimeZone,
+        blocks: ScheduleBlocks = .meals
     ) -> [ScheduleTuningOutput] {
-        let tuningEntries = Self.tuningEntries(for: pumpSchedule)
+        let tuningEntries = SuggestedSchedule.tuningEntries(for: pumpSchedule, blocks: blocks)
+        let blockIndices = SuggestedSchedule.blockIndices(for: pumpSchedule, blocks: blocks)
         let grouped = Dictionary(grouping: samples.filter { $0.category == .isf }) { entry in
-            ScheduleSlot.index(
+            blockIndices[ScheduleSlot.index(
                 for: entry.sample.date,
                 entries: tuningEntries,
                 timeZone: timeZone
-            )
+            )]
         }
 
-        return tuningEntries.enumerated().map { index, pumpEntry in
-            let currentISF = currentSchedule.value(atSecondsSinceMidnight: pumpEntry.secondsSinceMidnight)
+        return tuningEntries.enumerated().map { entryIndex, pumpEntry in
+            let index = blockIndices[entryIndex]
+            let currentISF = currentSchedule.value(atSecondsSinceMidnight: tuningEntries[index].secondsSinceMidnight)
             let result = tuneWithEvidence(
                 samples: grouped[index] ?? [],
                 currentISF: currentISF,
@@ -54,127 +131,80 @@ extension SensitivityTuner {
 }
 
 extension CarbRatioTuner {
-    /// Tune each carb-ratio block already configured in the pump profile.
-    /// Meal residuals follow the most recent logged meal, so absorption that
-    /// crosses a schedule boundary stays with the ratio active when the meal
-    /// was entered.
+    /// Tune each configured carb-ratio block from the meal periods whose first
+    /// meal was entered in that block. For an all-day pump ratio, propose
+    /// `blocks`. A period that starts mid-meal (a segment boundary or a
+    /// data gap) has no matching entry and is skipped.
     func tuneSchedule(
         samples: [CategorizedSample],
         eligibleCarbs: [CarbRecord],
-        attributionCarbs: [CarbRecord],
+        doses: [DoseRecord],
         currentProfile: TherapyProfile,
         pumpSchedule: DailySchedule<Double>,
-        tunedSensitivity: [ScheduleTuningOutput]
+        blocks: ScheduleBlocks = .meals
     ) -> [ScheduleTuningOutput] {
         let timeZone = currentProfile.timeZone
-        var carbsForAttribution = attributionCarbs
-        for carb in eligibleCarbs where !carbsForAttribution.contains(carb) {
-            carbsForAttribution.append(carb)
-        }
-        let sortedCarbs = carbsForAttribution
-            .map { carb in
-                (carb: carb, isEligible: eligibleCarbs.contains(carb))
-            }
-            .sorted { $0.carb.date < $1.carb.date }
-        var carbsBySlot = [[CarbRecord]](repeating: [], count: pumpSchedule.entries.count)
-        for carb in eligibleCarbs {
-            let slot = ScheduleSlot.index(for: carb.date, entries: pumpSchedule.entries, timeZone: timeZone)
-            carbsBySlot[slot].append(carb)
-        }
+        let tuningEntries = SuggestedSchedule.tuningEntries(for: pumpSchedule, blocks: blocks)
+        let blockIndices = SuggestedSchedule.blockIndices(for: pumpSchedule, blocks: blocks)
+        let periods = Self.mealPeriods(
+            samples: samples.map(\.sample),
+            basalSchedule: currentProfile.basalSchedule,
+            timeZone: timeZone
+        )
 
-        var deviationsBySlot = [Double](repeating: 0, count: pumpSchedule.entries.count)
-        let csfSamples = samples.filter { $0.category == .csf }.sorted { $0.sample.date < $1.sample.date }
-        if pumpSchedule.entries.count == 1 {
-            // Preserve the original whole-day calculation exactly for flat CR
-            // profiles, including meal absorption that began before a segment.
-            deviationsBySlot[0] = csfSamples.reduce(0) { $0 + $1.sample.deviation }
-        } else {
-            var latestCarbIndex = -1
-            var earliestLookbackIndex = 0
-            var attributionOnlyMealsInLookback = 0
-            for entry in csfSamples {
-                while latestCarbIndex + 1 < sortedCarbs.count,
-                      sortedCarbs[latestCarbIndex + 1].carb.date <= entry.sample.date {
-                    latestCarbIndex += 1
-                    if !sortedCarbs[latestCarbIndex].isEligible {
-                        attributionOnlyMealsInLookback += 1
-                    }
-                }
-                while earliestLookbackIndex <= latestCarbIndex,
-                      entry.sample.date.timeIntervalSince(
-                        sortedCarbs[earliestLookbackIndex].carb.date
-                      ) > ReplayEngine.carbLookback {
-                    if !sortedCarbs[earliestLookbackIndex].isEligible {
-                        attributionOnlyMealsInLookback -= 1
-                    }
-                    earliestLookbackIndex += 1
-                }
-                guard latestCarbIndex >= 0 else { continue }
-                // A pre-window or otherwise excluded meal may still explain
-                // this residual, so do not charge it to a newer eligible meal.
-                guard attributionOnlyMealsInLookback == 0 else { continue }
-                let attributedMeal = sortedCarbs[latestCarbIndex]
-                guard attributedMeal.isEligible else { continue }
-                let meal = attributedMeal.carb
-                guard entry.sample.date.timeIntervalSince(meal.date) <= ReplayEngine.carbLookback else {
-                    continue
-                }
-                let slot = ScheduleSlot.index(for: meal.date, entries: pumpSchedule.entries, timeZone: timeZone)
-                deviationsBySlot[slot] += entry.sample.deviation
+        var carbsBySlot = [Double](repeating: 0, count: tuningEntries.count)
+        var insulinBySlot = [Double](repeating: 0, count: tuningEntries.count)
+        var mealsBySlot = [Int](repeating: 0, count: tuningEntries.count)
+        var unassigned = eligibleCarbs.sorted { $0.date < $1.date }
+        for period in periods {
+            let meals = unassigned.filter {
+                $0.date >= period.start.addingTimeInterval(-Self.entryLead) && $0.date < period.end
             }
-        }
-
-        return pumpSchedule.entries.enumerated().map { index, pumpEntry in
-            let meals = carbsBySlot[index]
-            let totalCarbs = meals.reduce(0.0) { $0 + $1.grams }
-            let fallbackCurrentCR = currentProfile.carbRatioSchedule.value(
-                atSecondsSinceMidnight: pumpEntry.secondsSinceMidnight
+            guard let firstMeal = meals.first else { continue }
+            unassigned.removeAll { meals.contains($0) }
+            let isf = currentProfile.sensitivitySchedule.value(at: period.start, timeZone: timeZone)
+            let needed = Self.neededInsulin(
+                for: period,
+                netDelivered: Self.netInsulin(
+                    doses: doses,
+                    from: period.start,
+                    to: period.end,
+                    basalSchedule: currentProfile.basalSchedule,
+                    timeZone: timeZone
+                ),
+                isf: isf
             )
-            guard totalCarbs > 0 else {
+            // oref0 drops periods whose needed insulin is not positive.
+            guard needed.isFinite, needed > 0 else { continue }
+            let slot = blockIndices[ScheduleSlot.index(for: firstMeal.date, entries: tuningEntries, timeZone: timeZone)]
+            carbsBySlot[slot] += meals.reduce(0) { $0 + $1.grams }
+            insulinBySlot[slot] += needed
+            mealsBySlot[slot] += meals.count
+        }
+
+        return tuningEntries.enumerated().map { entryIndex, pumpEntry in
+            let index = blockIndices[entryIndex]
+            let currentCR = currentProfile.carbRatioSchedule.value(
+                atSecondsSinceMidnight: tuningEntries[index].secondsSinceMidnight
+            )
+            guard carbsBySlot[index] > 0, insulinBySlot[index] > 0, currentCR > 0, pumpEntry.value > 0 else {
                 return ScheduleTuningOutput(
                     secondsSinceMidnight: pumpEntry.secondsSinceMidnight,
-                    tunedValue: fallbackCurrentCR,
+                    tunedValue: currentCR,
                     pumpValue: pumpEntry.value,
                     untuned: true
                 )
             }
-
-            var replayCSFTotal = 0.0
-            var targetISFTotal = 0.0
-            var currentCRTotal = 0.0
-            for meal in meals {
-                let currentISF = currentProfile.sensitivitySchedule.value(at: meal.date, timeZone: timeZone)
-                let currentCR = currentProfile.carbRatioSchedule.value(at: meal.date, timeZone: timeZone)
-                let targetISF = ScheduleSlot.value(
-                    at: meal.date,
-                    in: tunedSensitivity,
-                    timeZone: timeZone
-                )
-                replayCSFTotal += meal.grams * currentISF / currentCR
-                targetISFTotal += meal.grams * targetISF
-                currentCRTotal += meal.grams * currentCR
-            }
-
-            let currentCR = currentCRTotal / totalCarbs
-            let replayCSF = replayCSFTotal / totalCarbs
-            let targetISF = targetISFTotal / totalCarbs
-            // The scalar tuner consumes replayISF/currentCR. Reconstructing an
-            // equivalent replayISF lets it retain its caps, stepping, and
-            // fixture-pinned behavior while using the meal-weighted CSF.
-            let result = tuneWithEvidence(
-                mealDeviations: deviationsBySlot[index],
-                totalMealCarbs: totalCarbs,
-                replayISF: replayCSF * currentCR,
-                targetISF: targetISF,
-                currentCR: currentCR,
-                pumpCR: pumpEntry.value
-            )
             return ScheduleTuningOutput(
                 secondsSinceMidnight: pumpEntry.secondsSinceMidnight,
-                tunedValue: result.value,
+                tunedValue: stepped(
+                    fullNewCR: carbsBySlot[index] / insulinBySlot[index],
+                    currentCR: currentCR,
+                    pumpCR: pumpEntry.value
+                ),
                 pumpValue: pumpEntry.value,
-                untuned: result.untuned,
-                evidenceCount: meals.count
+                untuned: false,
+                evidenceCount: mealsBySlot[index]
             )
         }
     }
