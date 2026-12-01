@@ -190,7 +190,7 @@ extension CarbRatioTuner {
             guard carbsBySlot[index] > 0, insulinBySlot[index] > 0, currentCR > 0, pumpEntry.value > 0 else {
                 return ScheduleTuningOutput(
                     secondsSinceMidnight: pumpEntry.secondsSinceMidnight,
-                    tunedValue: currentCR,
+                    tunedValue: untunedValue(currentCR: currentCR, pumpCR: pumpEntry.value),
                     pumpValue: pumpEntry.value,
                     untuned: true
                 )

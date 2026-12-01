@@ -73,6 +73,15 @@ struct Person: Codable, Identifiable, Hashable, Sendable {
         return URLComponents(string: string)?.host?.lowercased()
     }
 
+    /// Whether `run` analyzed this person's current site. A legacy run without
+    /// a recorded origin matches on host alone.
+    func isSource(of run: SavedRun) -> Bool {
+        if let origin = run.origin {
+            return SiteOrigin.url(fromUserInput: siteURL).flatMap(SiteOrigin.init(url:)) == origin
+        }
+        return run.siteHost.lowercased() == siteHost
+    }
+
     /// The Keychain account that holds this site's token.
     var tokenAccount: String? { CredentialStore.accountKey(from: siteURL) }
 

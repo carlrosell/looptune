@@ -26,6 +26,9 @@ final class TuningViewModel {
     var selectedRunID: String?
 
     private let people: PeopleStore
+    private let runner: AnalysisRunner
+    /// The analysis in flight, if any. Tests await it to observe completion.
+    @ObservationIgnored private(set) var runTask: Task<Void, Never>?
 
     var person: Person? { people.person(id: personID) }
 
@@ -33,16 +36,22 @@ final class TuningViewModel {
         runs.first { $0.id == selectedRunID }
     }
 
-    init(personID: String, people: PeopleStore) {
+    init(personID: String, people: PeopleStore, runner: @escaping AnalysisRunner = liveAnalysis) {
         self.personID = personID
         self.people = people
+        self.runner = runner
         runs = people.runs(for: personID)
         selectedRunID = runs.first?.id
     }
 
+    /// True while an analysis is pending.
+    var isRunning: Bool {
+        phase == .running
+    }
+
     var canRun: Bool {
         guard let person else { return false }
-        return !person.siteURL.isEmpty && phase != .running
+        return !person.siteURL.trimmingCharacters(in: .whitespaces).isEmpty && !isRunning
     }
 
     func run() {
@@ -50,38 +59,33 @@ final class TuningViewModel {
         phase = .running
         notice = nil
 
-        let urlString = person.siteURL
-        let token = people.token(for: person)
-        let credentials: NightscoutCredentials = token.isEmpty ? .none : .token(token)
-        let config = TuningConfiguration(
-            days: person.days,
-            insulinType: person.insulinType,
-            scheduleBlocks: person.scheduleBlocks,
-            inRange: person.inRange
+        let request = AnalysisRequest(
+            urlString: person.siteURL,
+            token: people.token(for: person),
+            configuration: TuningConfiguration(
+                days: person.days,
+                insulinType: person.insulinType,
+                scheduleBlocks: person.scheduleBlocks,
+                inRange: person.inRange
+            ),
+            endingAt: Date()
         )
-        let now = Date()
+        let runner = self.runner
         let personID = personID
 
-        Task {
+        runTask = Task {
             do {
-                let output = try await Task.detached(priority: .userInitiated) {
-                    let client = try NightscoutClient(rawURLString: urlString, credentials: credentials)
-                    // Finished days are served from the local day cache; the
-                    // current day is always fetched fresh.
-                    // All settings together plus each setting on its own, so
-                    // the effect of a single change can be compared.
-                    return try await TuningPipeline().runAllScopes(client: client, configuration: config, endingAt: now, cache: DayCache())
-                }.value
+                let output = try await runner(request)
                 guard let all = output.reports.first(where: { $0.scope == .all }) else {
                     throw TuningPipeline.PipelineError.noGlucose
                 }
 
                 let run = SavedRun(
-                    id: RunStore.makeID(createdAt: now),
-                    createdAt: now,
-                    siteHost: output.host,
-                    days: config.days,
-                    insulinType: config.insulinType,
+                    id: RunStore.makeID(createdAt: request.endingAt),
+                    createdAt: request.endingAt,
+                    origin: output.origin,
+                    days: request.configuration.days,
+                    insulinType: request.configuration.insulinType,
                     recommendation: all.recommendation,
                     diagnostics: all.diagnostics,
                     scopedReports: output.reports,
@@ -110,28 +114,9 @@ final class TuningViewModel {
         }
     }
 
+    /// The failure text the app shows. It never includes text carried by the
+    /// error, such as a failing request URL with its access token.
     static func describe(_ error: Error) -> String {
-        switch error {
-        case NightscoutError.unauthorized:
-            return "Not authorized. Check your access token."
-        case NightscoutError.invalidURL:
-            return "That doesn't look like a valid Nightscout URL."
-        case let NightscoutError.httpStatus(code):
-            return "Nightscout returned HTTP \(code)."
-        case let NightscoutError.partialDecoding(path, skipped):
-            return "Nightscout returned \(skipped) malformed record\(skipped == 1 ? "" : "s") from \(path). No recommendation was made."
-        case TuningPipeline.PipelineError.noProfile:
-            return "No profile found on this Nightscout site."
-        case TuningPipeline.PipelineError.noGlucose:
-            return "Not enough glucose data in the selected window."
-        case let TuningPipeline.PipelineError.insufficientUsableData(minimum, actual):
-            return "Only \(actual) usable samples remained; at least \(minimum) are required. No recommendation was made."
-        case TuningPipeline.PipelineError.invalidAnalysisWindow:
-            return "The selected analysis window is invalid."
-        case let TuningPipeline.PipelineError.invalidInput(field):
-            return "The \(field) data is invalid, so no recommendation was made."
-        default:
-            return "\(error)"
-        }
+        ErrorMessage.describe(error)
     }
 }

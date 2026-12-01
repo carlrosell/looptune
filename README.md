@@ -54,21 +54,34 @@ LoopTune suggests the same time blocks for both, set with **Blocks** in the
 person's settings (CLI: `--blocks meals|six-hours|6,10,14`) as any number of start
 hours. The default is meal blocks 06–10, 10–14 and 14–06. A block that crosses
 midnight is entered in Loop at 00:00 and at its own start, with one value.
-Blocks without usable evidence stay unchanged. An analysis requires at least 12 usable five-minute samples.
-Within that analysis, each ISF block needs 10 usable ISF samples. A carb-ratio
-block needs at least one complete meal period: from a logged meal until its
-carbs are gone and most of the insulin has acted. As in oref0, the carb ratio
-compares the carbs with all insulin given in that period plus any correction
-still needed at the end, so insulin Loop adds while glucose stays high after a
-meal counts toward it. The app can also show each setting changed on its own
-(basal only, ISF only, or carb ratio only) next to the all-settings report.
+A basal hour or block without enough evidence of its own gets no
+recommendation: LoopTune shows your pump value and a value interpolated from
+the nearest blocks with evidence, marks it as insufficient data in the app,
+report, JSON and Loop schedule, and leaves the choice to you
+([ADR 0011](adr/0011-insufficient-evidence-blocks.md)).
+Evidence is measured in CGM time, so one-minute and five-minute sensors carry
+the same weight, and the trailing glucose trend covers 20 minutes at any
+cadence. Evidence counts are five-minute intervals of CGM time. An analysis
+requires at least one hour of usable evidence. Within that analysis, each ISF
+block needs 50 minutes of usable ISF evidence. A carb-ratio block needs at least
+one complete meal period: from a logged meal until its carbs are gone and most
+of the insulin has acted. As in oref0, the carb ratio compares the carbs with
+all insulin given in that period plus any correction still needed at the end,
+so insulin Loop adds while glucose stays high after a meal counts toward it.
+The app can also show each setting changed on its own (basal only, ISF only, or
+carb ratio only) next to the all-settings report.
 
 ## Validation status
 
-The tuning math is pinned to the reference implementation by **golden parity
-fixtures**: the ISF and basal tuners reproduce the output of oref0's real
-`autotune` JavaScript (run via node against crafted inputs) to within 0.001,
-including its rounding and smoothing quirks. The forward model is the
+Selected tuning math is pinned to the reference implementation by **golden
+parity fixtures**: on three crafted, pre-categorized scenarios, the ISF and
+basal tuners reproduce the output of oref0's real `autotune` JavaScript to
+within 0.001, including its rounding and smoothing quirks. LoopTune itself does
+not smooth basal hours without evidence; the parity tests use an oref0 mode for
+that step ([ADR 0011](adr/0011-insufficient-evidence-blocks.md)). The fixtures do not
+cover carb-ratio tuning, categorization, or replay. See
+[the fixture README](Tests/LoopTuneKitTests/Fixtures/oref0/README.md) for the
+oracle's scope and the regeneration commands. The forward model is the
 unmodified LoopKit `LoopAlgorithm` package. That said, **LoopTune as a whole
 has not been clinically validated** — parity with reference code is an
 engineering guarantee, not a medical one.
@@ -90,12 +103,29 @@ LOOPTUNE_TOKEN='<access-token>' \
 `looptune fetch <url>` prints a diagnostic summary (sample counts, timezone,
 units, auth status) without tuning.
 
+Each run retrieves every glucose entry and treatment in its window, splitting
+any query that returns 1,000 or more records in case a server capped it, and
+fetches profile history back to the settings active at the earliest replay
+input. If either cannot be retrieved completely, the run fails instead of
+analyzing partial data
+([ADR 0005](adr/0005-complete-nightscout-fetches.md)).
+
 Fetched days are cached locally (`~/Library/Application Support/LoopTune/DayCache`,
-one JSON file per site and UTC day). A day is cached once it has been over for
+one JSON file per site and UTC day). Sites are kept apart by scheme, host, and
+port, so `http://localhost:1337` and `http://localhost:8080` never share cached
+data. Days cached by older versions, which were keyed by hostname alone, are
+deleted on the next run and refetched. Only completely retrieved days are
+cached; days cached before completeness was recorded are refetched once. A day
+is cached once it has been over for
 24 hours — Loop edits treatments retroactively for about a day — and cached
 days older than 30 days are deleted automatically. Pass `--no-cache` to bypass
 the cache; delete the directory to reset it. Cache and run-history directories
 are owner-only (`0700`), and their health-data JSON files are `0600`.
+
+Requests use HTTPS; plain HTTP is accepted only for `localhost` and loopback
+addresses. Redirects are followed only within the same scheme, host, and port,
+so credentials never reach another site. A site that redirects elsewhere,
+including from `http` to `https`, fails until you enter its final address.
 
 ### App
 
@@ -120,7 +150,18 @@ remembered.
 
 ## Development
 
-- `swift build` / `swift test` (167 tests across 31 suites)
+- Work coordination uses repo-local [coordinator, worker, and lander skills](AGENTS.md),
+  [GitHub task issues](https://github.com/carlrosell/looptune/issues?q=is%3Aissue%20is%3Aopen%20label%3Atask),
+  and [architecture decision records](adr/README.md). Read the
+  [workflow](docs/coordination.md) and run `python3 tools/status.py --no-local`
+  for current task state. The [repository audit](docs/code-reviews/2026-10-12-repository-audit-review.md)
+  links each finding to its remediation issue.
+- `swift build` / `swift test` (371 tests across 64 suites)
+- `LOOPTUNE_REDIRECT_STRESS=5000 swift test --filter RedirectStressTests/fakeSites`
+  runs rounds of concurrent redirects through the real `URLSessionTransport`
+  (#41). The suite is skipped unless the variable sets a round count. The
+  `loopbackServers` case uses real local servers and is slower, so use about
+  50 rounds for it.
 - `scripts/dev.sh` — watch mode: rebuilds and relaunches the app on every
   save (the app restores its state on launch, so a relaunch is nearly free);
   pass `release` for an optimized build

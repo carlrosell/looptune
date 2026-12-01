@@ -5,9 +5,12 @@ public struct ScheduleTuningOutput: Sendable, Equatable {
     public var secondsSinceMidnight: Int
     public var tunedValue: Double
     public var pumpValue: Double
-    /// True when this block had too little usable evidence and stayed unchanged.
+    /// True when this block had too little usable evidence to tune. Its value
+    /// carries the current setting forward within the pump-relative caps for
+    /// chained replay. `TuningRecommendation` never presents it (ADR 0011).
     public var untuned: Bool
-    /// Usable ISF samples or logged meals behind this block.
+    /// Usable ISF evidence in five-minute intervals, or logged meals, behind
+    /// this block.
     public var evidenceCount: Int
     /// Chained day windows in which this block had no usable tuning evidence.
     public var daysMissing: Int
@@ -44,6 +47,34 @@ public struct TuningOutput: Sendable, Equatable {
         case outOfOrderOffset(ScheduledParameter, previousOffset: Int, offset: Int)
     }
 
+    /// A per-hour collection that must hold one entry for each local hour.
+    public enum HourlyCollection: String, Sendable, Equatable, CaseIterable {
+        case tunedBasal
+        case pumpBasal
+        case untunedBasal
+        case basalSampleCount
+        /// The chained tuner's `daysMissingByHour`, when supplied to
+        /// `TuningRecommendation`.
+        case daysMissing
+    }
+
+    /// A per-hour collection does not contain `expectedCount` entries.
+    public struct HourlyCountError: Error, Sendable, Equatable {
+        public static let expectedCount = 24
+
+        public var collection: HourlyCollection
+        public var count: Int
+
+        public init(collection: HourlyCollection, count: Int) {
+            self.collection = collection
+            self.count = count
+        }
+    }
+
+    // The hourly arrays hold 24 entries, indexed by local hour. The throwing
+    // initializer checks them. The nonthrowing initializer and the public
+    // properties cannot, so `TuningRecommendation.init(from:)` checks them again
+    // before indexing and throws `HourlyCountError` instead of trapping.
     public var tunedBasalHourly: [Double]
     public var pumpBasalHourly: [Double]
     public var untunedBasalHours: [Bool]
@@ -58,11 +89,13 @@ public struct TuningOutput: Sendable, Equatable {
     public var tunedCarbRatio: Double { Self.timeWeightedAverage(carbRatioSchedule, keyPath: \.tunedValue) }
     public var pumpCarbRatio: Double { Self.timeWeightedAverage(carbRatioSchedule, keyPath: \.pumpValue) }
 
-    /// Count of categorized samples per category (for confidence reporting).
+    /// Categorized evidence per category in five-minute intervals (for
+    /// confidence reporting).
     public var categoryCounts: [DeviationCategory: Int]
-    /// Total categorized samples analyzed.
+    /// Total categorized evidence analyzed, in five-minute intervals.
     public var totalSamples: Int
-    /// Basal-categorized samples per local hour (data coverage, for charts).
+    /// Basal-categorized evidence per local hour in five-minute intervals
+    /// (data coverage, for charts).
     public var basalSampleCountByHour: [Int]
 
     public init(
@@ -123,6 +156,24 @@ public struct TuningOutput: Sendable, Equatable {
         self.categoryCounts = categoryCounts
         self.totalSamples = totalSamples
         self.basalSampleCountByHour = basalSampleCountByHour
+        try validateHourlyCounts()
+    }
+
+    /// Checks this output's hourly arrays and, when supplied, a matching
+    /// `daysMissingByHour`.
+    func validateHourlyCounts(daysMissingByHour: [Int]? = nil) throws {
+        var counts: [(HourlyCollection, Int)] = [
+            (.tunedBasal, tunedBasalHourly.count),
+            (.pumpBasal, pumpBasalHourly.count),
+            (.untunedBasal, untunedBasalHours.count),
+            (.basalSampleCount, basalSampleCountByHour.count),
+        ]
+        if let daysMissingByHour {
+            counts.append((.daysMissing, daysMissingByHour.count))
+        }
+        for (collection, count) in counts where count != HourlyCountError.expectedCount {
+            throw HourlyCountError(collection: collection, count: count)
+        }
     }
 
     static func validate(
@@ -261,8 +312,14 @@ public struct LoopTuner: Sendable {
             blocks: blocks
         )
 
-        var counts: [DeviationCategory: Int] = [:]
-        for entry in categorized { counts[entry.category, default: 0] += 1 }
+        // Evidence is measured in five-minute intervals of CGM time, not
+        // readings, so a one-minute sensor does not count five times over.
+        // Category counts are apportioned so they add up to `totalSamples`.
+        var durations: [DeviationCategory: TimeInterval] = [:]
+        for entry in categorized { durations[entry.category, default: 0] += entry.sample.duration }
+        let categories = DeviationCategory.allCasesOrdered.filter { durations[$0] != nil }
+        let apportioned = DeviationSample.fiveMinuteIntervals(apportioning: categories.map { durations[$0]! })
+        let counts = Dictionary(uniqueKeysWithValues: zip(categories, apportioned))
 
         return try TuningOutput(
             tunedBasalHourly: basalResult.hourlyRates,
@@ -271,7 +328,7 @@ public struct LoopTuner: Sendable {
             sensitivitySchedule: sensitivitySchedule,
             carbRatioSchedule: carbRatioSchedule,
             categoryCounts: counts,
-            totalSamples: categorized.count,
+            totalSamples: DeviationSample.fiveMinuteIntervals(of: deviations),
             basalSampleCountByHour: basalResult.sampleCounts
         ).holding(outside: scope, at: currentProfile)
     }

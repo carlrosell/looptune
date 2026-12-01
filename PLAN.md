@@ -4,6 +4,11 @@
 > status table and the phase checklists as work lands. Keep the "Status log"
 > at the bottom append-only so we can always see how we got here.
 
+Task ownership and PR state follow the [coordination workflow](docs/coordination.md).
+Durable decisions live in [ADRs](adr/README.md). The
+[2026-10-12 audit](docs/code-reviews/2026-10-12-repository-audit-review.md) links
+all 20 findings to their remediation issues and records each finding's status.
+
 ---
 
 ## 1. Vision
@@ -75,7 +80,7 @@ valid to enter into Loop's therapy settings.
 │                          LoopTuneKit                             │
 │                                                                   │
 │  Nightscout/    HTTP client, auth (token/api-secret/JWT), DTOs,   │
-│                 per-day windowed fetch, redirect normalization    │
+│                 per-day windowed fetch, same-origin redirects     │
 │      │                                                            │
 │      ▼                                                            │
 │  Ingest/        NS DTO → domain model; profile schedule expansion │
@@ -145,7 +150,7 @@ datum, from LoopAlgorithm, the equivalents of the oref0 quantities:
 |---|---|
 | `BGI` (insulin-only ΔBG/5m) | difference of consecutive `insulinFx` cumulative values |
 | `deviation` | `deviations[i]` (per-interval, already carb-adjusted) |
-| `avgDelta` | mean of last 4 five-min glucose deltas (same as oref0) |
+| `avgDelta` | mean five-min glucose delta over the trailing 20 minutes of CGM time (oref0's four five-min deltas, at any cadence) |
 | `iob.activity`, `iob.iob` | `insulinOnBoardTimeline(…)` + activity via `insulinFx` slope |
 | `basalBGI` | `scheduledBasal(t) × ISF(t) / 60 × 5` (same formula) |
 | COB / CSF | LoopAlgorithm `dynamicCarbsOnBoard` / CarbStatus (Loop's model, replaces oref0's `min_5m_carbimpact` decay) |
@@ -177,16 +182,27 @@ deviations when BG < 80 (post-hypo rebound guard).
 
 ### 3.3 Parameter tuning (adapted from `autotune/index.js`)
 
+Each datum is one CGM interval. Its deviation and BGI are five-minute rates.
+Sums and medians weight each datum by its duration in five-minute intervals,
+evidence minimums compare CGM time rather than readings, and evidence is
+reported in five-minute intervals
+([ADR 0007](adr/0007-measure-tuning-evidence-by-cgm-duration.md)).
+Regular five-minute data gives every datum weight 1, as in oref0.
+
 - **Basal (per hour, 24 slots):** `basalNeeded(h) = 0.2 × Σdeviations(h) / ISF`.
   Positive → add `basalNeeded/3` to hours h−3, h−2, h−1 (wrap mod 24); negative →
   scale those 3 hours by `1 + basalNeeded/threeHourSum`. Then clamp each hour to
-  `[pumpRate(h)×autotuneMin, pumpRate(h)×autotuneMax]`. Unused-hour smoothing:
-  `0.8×orig + 0.1×lastAdjusted + 0.1×nextAdjusted`, increment `untuned(h)`
-  counter (surfaced as "days missing"). Hours evaluated in **profile timezone**.
+  `[pumpRate(h)×autotuneMin, pumpRate(h)×autotuneMax]`. An hour that no basal
+  evidence informs keeps its current rate and counts as a day missing; oref0's
+  `0.8×orig + 0.1×lastAdjusted + 0.1×nextAdjusted` smoothing is replaced by the
+  interpolated alternative in §3.6 (kept only as a parity-test mode). Hours
+  evaluated in **profile timezone**.
 - **ISF (per configured Loop block):** per ISF datum
   `ratio = 1 + deviation/BGI`; `fullNewISF = ISF × median(ratios)` (needs ≥10
-  usable datapoints in that block, else unchanged); optional blend toward pump
-  ISF via `adjustmentFraction` (default 1.0 = none);
+  usable five-minute intervals, or 50 minutes, in that block; otherwise the
+  block has insufficient data and keeps the pump value with an interpolated
+  alternative, §3.6); optional blend toward pump ISF via `adjustmentFraction`
+  (default 1.0 = none);
   `newISF = 0.8×ISF + 0.2×adjustedISF`; clamp
   `[pumpISF/autotuneMax, pumpISF/autotuneMin]`. LoopTune preserves the pump's
   existing time boundaries and does not invent new schedule blocks. A flat
@@ -228,6 +244,32 @@ window length. Default window 7 days (max 30), matching AutotuneWeb/nighttune.
 - **Confidence:** per basal hour and per parameter, show days-of-real-data vs
   interpolated (AutotuneWeb's green/red strip). Downweight/flag meal-dominated
   basal hours (they get flattened — `03` pitfalls).
+
+### 3.6 Blocks without sufficient evidence
+
+[ADR 0011](adr/0011-insufficient-evidence-blocks.md). A basal hour, ISF block
+or carb-ratio block whose tuner found no usable evidence (or rejected its
+computation) on every day of the final settings period has **insufficient
+data**. LoopTune makes no recommendation for it: the recommended value is the
+pump value, and the value the tuner carried forward is never shown. Beside it,
+every output shows an **interpolated alternative** and its sources, and the
+user chooses which to enter:
+
+- nearest evidence-backed block before and after, wrapping at midnight,
+  weighted by the time between block midpoints;
+- one evidence-backed block in the schedule → its value;
+- none, or a single-block schedule → no alternative, pump value only;
+- ISF and carb ratio: capped to the block's pump-relative limits, then Loop's
+  guardrails; basal: Loop's guardrails, then the hour's limits, then rounded to
+  the pump increment like a recommendation.
+
+The alternative's change tier and guardrail status are relative to the pump
+value and labelled as the alternative's. The pump value is shown at its stored
+precision wherever it is a choice. JSON keeps its existing keys (`recommended` =
+pump value) and adds `evidenceStatus`, `interpolated`, `note` and a top-level
+`insufficientData` summary; the Loop schedule keeps the pump rate and marks the
+entry with both values. The basal chart draws no LoopTune line for these hours:
+they are shaded and the alternative is dashed.
 
 ---
 
@@ -316,6 +358,7 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
 - [x] Injectable `NightscoutTransport` + stub-based tests (39 tests green)
 - [ ] devicestatus endpoint + JWT (deferred — not needed for core tuning)
 - [x] Per-day fetch orchestration with dose/carb/glucose lookback padding (implemented in pipeline/cache)
+- [x] Complete fetches: saturated range queries are split, profile history reaches the earliest replay input, and incomplete data fails the run ([ADR 0005](adr/0005-complete-nightscout-fetches.md))
 
 ### Phase 3 — Ingest ✅ (core)
 - [x] Profile doc → `TherapyProfile` (store[defaultProfile], TZ incl. ETC/GMT sign inversion, mmol→mg/dL for ISF/targets/suspend threshold)
@@ -396,7 +439,7 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
       profile, pump-anchored caps, per-hour days-missing + coverage accumulation,
       daily ISF/CR trajectories; pipeline chains any window > 1 day
 - [x] **oref0 golden parity fixtures**: generated by running oref0's real
-      `tuneAllTheThings` (commit 88cf032) via `node references/gen_oref0_fixtures.js`;
+      `tuneAllTheThings` (commit 88cf032) via `scripts/generate-oref0-fixtures.js`;
       SensitivityTuner and BasalTuner match oref0 to ±0.001 on all scenarios after
       reproducing its exact rounding (3dp sums/rates, 2dp basalNeeded, 3dp p50) and
       smoothing quirks (forward pass, live-array reads, 0/23 defaults, no wrap)
@@ -422,9 +465,10 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
 - **OQ-3.** UAM handling for Loop: default UAM→basal. Expose as an option?
   nighttune defaults `uam_as_basal = true`. Likely keep as an advanced toggle.
 - **OQ-4 (settled).** Tune existing Loop ISF and carb-ratio schedule blocks
-  independently. Preserve existing boundaries and leave sparse blocks unchanged.
+  independently. Preserve existing boundaries. Sparse blocks keep the pump
+  value and offer an interpolated alternative (§3.6, ADR 0011).
   When Loop has one all-day value, suggest the same blocks for both settings,
-  set per analysis as any list of start hours (default meal blocks 06–10,
+  set per person as any list of start hours (default meal blocks 06–10,
   10–14 and 14–06).
 - **OQ-5 (settled for v1).** Exclude intervals whose override changes insulin
   needs from basal/ISF/CR attribution and report the excluded sample count.
@@ -565,14 +609,94 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
   indefinite-override resolution), and `GlucoseIngest` (filter/sort/dedupe). 53
   tests green. Profile-history alignment and basal-gap filling deferred to the
   Phase 4 window builder where they're actually consumed.
+- **2026-10-12**: Recorded the full repository audit and linked all 20 findings
+  to GitHub remediation issues. Added shared coordinator, worker, and lander
+  skills, issue and PR templates, ADRs 0000 through 0002, read-only status
+  tooling, documentation checks, and CI coverage for the workflow tools.
+  All findings remain open; no application behavior changed.
+- **2026-10-12**: Landed wave 1 of the audit remediation for SEC-01 (#25),
+  CORE-01 (#26), CORE-04 (#27), and CORE-02 (#29). Plain HTTP is limited to
+  validated loopback literals; no-evidence ISF and CR blocks stay within
+  pump-relative caps; a therapy change resets chained output and evidence,
+  reporting insufficient data when the final settings lack evidence; and final
+  basal rates, including rounding, stay inside tuning and Loop limits with
+  change tiers taken from the entered rate. The audit records commits and
+  verification for each. DATA-01 (#28) remains in review.
+- **2026-10-12**: Landed DATA-01 (#28), completing wave 1 of the audit
+  remediation. Sites are identified by canonical origin (scheme, validated
+  host, and effective port), so sites sharing a hostname no longer share
+  cached days; the cache moved to an origin-keyed `v2` layout and older
+  hostname-only entries are refetched once. ADR 0003 is accepted. The audit
+  records the commit and verification.
+- **2026-10-12**: Landed CORE-03 (#32) and SEC-03 (#33) from wave 2 of the
+  audit remediation. Schedule expansion now matches direct lookup through
+  repeated and skipped daylight-saving hours, including 30-minute shifts.
+  Network requests follow redirects only within the original site's origin and
+  check the HTTPS or loopback rule on every hop, so credentials never reach
+  another site; ADR 0006 is accepted. The audit records the commits and
+  verification.
+- **2026-10-12**: Landed CORE-06 (#38) and DATA-04 (#36) from wave 2 of the
+  audit remediation. Replay models every input with the therapy settings
+  recorded at its start, through one historical replay context shared by
+  tuning and diagnostics (ADR 0004). Nightscout fetches subdivide saturated or
+  possibly capped responses and require profile history to reach the earliest
+  replay input, failing instead of truncating (ADR 0005). Both ADRs are
+  accepted, and the audit records the commits and verification.
+- **2026-10-12**: Landed CORE-05 (#34) and CORE-07 (#39), completing wave 2 of
+  the audit remediation. Tuning weights and evidence now measure CGM time
+  rather than reading counts, so recommendations no longer depend on sensor
+  cadence (ADR 0007). Replay retains meals for their full modeled absorption
+  and rejects absorption times the model cannot bound (ADR 0008). Both ADRs
+  are accepted, and the audit records the commits and verification. An
+  intermittent Foundation trap in the redirect tests is tracked as #41.
+- **2026-10-13**: Landed the first wave-3 audit fixes: ARC-01 (#46), ARC-02
+  (#44), DOC-01 (#45), APP-01 (#47), and DATA-03 (#48). The unused connection
+  form is gone, recommendation construction rejects malformed hourly arrays
+  instead of trapping, the oref0 fixtures can be regenerated from a pinned
+  clone, a completed run persists the settings it actually used, and
+  out-of-range Nightscout timestamps are rejected before they reach the cache.
+  The audit records the commits and verification.
+- **2026-10-13**: Landed SEC-02 (#50) and DATA-02 (#43) from wave 3 of the
+  audit remediation. Site URLs lose any user information before requests or
+  storage, and the transport refuses URLs that carry it (ADR 0009, accepted).
+  Saved runs with out-of-day schedule offsets, invalid basal hours, or
+  overflowing evidence counts are skipped instead of crashing the app. The
+  audit records the commits and verification.
+- **2026-10-13**: Landed APP-02 (#53) and the #41 test fix (#54) from wave 3
+  of the audit remediation. Results and run history show each saved run's own
+  site, including sites that differ only by port. The fake HTTPS site used by
+  the redirect tests no longer races the redirect delegate, which removes the
+  intermittent SIGTRAP in the test suite; production redirect handling was
+  unchanged. The audit records APP-02's commit and verification.
+- **2026-10-13**: Landed SEC-04 (#58), completing the 2026-10-12 audit
+  remediation: all 20 findings are fixed and recorded with their commits and
+  verification. Errors reach the app and CLI only through controlled messages
+  built from the error's type and code, so failing request URLs and access
+  tokens are never shown (ADR 0010, accepted).
+- **2026-10-13**: Landed three wave-4 follow-ups to the audit. Saved run
+  diagnostics with out-of-day hours or overflowing evidence counts are skipped
+  on load instead of crashing the diagnostics view, and evidence durations
+  format without overflow (#52, #60). Two test-only flakes are fixed: the
+  view-model tests wait for a run request with a signal instead of a fixed
+  two-second poll (#55, #61), and the chart-rendering tests draw into a bitmap
+  they own instead of reading back `ImageRenderer`'s snapshot (#49, #63). No
+  known flaky tests remain in the suite.
+- **2026-10-13**: Landed #37 (#62), completing wave 4. A basal hour, ISF
+  block, or carb-ratio block without sufficient evidence under the final
+  settings no longer carries a historical value forward: every output shows
+  the pump value beside a value interpolated from the nearest evidence-backed
+  blocks, with its sources and guardrail status, and the user chooses which to
+  enter (§3.6, ADR 0011, accepted). Production basal tuning drops oref0's
+  0.8/0.1/0.1 smoothing of unused hours; the oref0 parity fixtures still check
+  it through a test-only mode, unchanged.
 - **2026-12-01:** Flat carb-ratio profiles now receive meal blocks 06–10,
   10–14 and 14–06 instead of six-hour blocks. The 14–06 block spans midnight,
   so its 00:00 and 14:00 entries share evidence and one value.
 - **2026-12-01:** The suggested blocks are now one setting for both ISF and
-  carb ratio (app sidebar **Blocks**, CLI `--blocks`), defaulting to meal
+  carb ratio (person settings **Blocks**, CLI `--blocks`), defaulting to meal
   blocks. ISF evidence for 00:00 and 14:00 is pooled the same way.
 - **2026-12-01:** Blocks are now any list of start hours (`ScheduleBlocks`),
-  edited in the sidebar with presets (meals, every 4/6/8 hours, whole day) or
+  edited in the person's settings with presets (meals, every 4/6/8 hours, whole day) or
   passed to the CLI as `--blocks 6,10,14`.
 - **2026-12-01:** The app starts in a People window. Each person holds a
   Nightscout site and analysis settings and opens in their own window with
@@ -582,3 +706,7 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⏸️ blocked
   passed as `TuningConfiguration.inRange` and stored with each run's
   diagnostics for the daily time in range and the hourly chart's reference
   lines. Tuning does not use them.
+- **2026-12-01:** Merged the audit remediation from `main`. The meal-period
+  carb ratio, time blocks and scopes run inside the epoch-based chained tuner,
+  untuned carb-ratio blocks are capped like ISF, and the view model keeps the
+  injectable analysis runner, now fed from the person's settings.

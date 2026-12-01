@@ -18,10 +18,10 @@ struct SidebarView: View {
             Section {
                 Button(action: model.run) {
                     HStack(spacing: 8) {
-                        if model.phase == .running {
+                        if model.isRunning {
                             ProgressView().controlSize(.small)
                         }
-                        Text(model.phase == .running ? "Analyzing…" : "Analyze")
+                        Text(model.isRunning ? "Analyzing…" : "Analyze")
                             .frame(maxWidth: .infinity)
                     }
                 }
@@ -50,7 +50,7 @@ struct SidebarView: View {
             if !model.runs.isEmpty {
                 Section("Recent analyses") {
                     ForEach(model.runs) { run in
-                        RunRow(run: run)
+                        RunRow(run: run, showsSource: !(model.person?.isSource(of: run) ?? false))
                             .tag(run.id)
                             .contextMenu {
                                 Button("Delete", role: .destructive) {
@@ -75,18 +75,33 @@ struct SidebarView: View {
     }
 }
 
-/// One row in the run history: when it ran and the headline changes.
+/// One row in the run history: when it ran, the site it analyzed, and the
+/// headline changes.
 struct RunRow: View {
     let run: SavedRun
+    /// Shown when the run came from another site than the person's current
+    /// one, for example after their site URL was changed.
+    var showsSource = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(run.createdAt, format: .dateTime.month().day().hour().minute())
                 .font(.callout.weight(.medium))
+            if showsSource {
+                RunSourceLabel(source: run.source)
+            }
             Text(run.headline)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+            let insufficient = run.recommendation.insufficientData
+            if !insufficient.isEmpty {
+                Label("Insufficient data: \(insufficient.description)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .help("These blocks show your pump value and an interpolated alternative instead of a recommendation.")
+            }
         }
         .padding(.vertical, 2)
     }
@@ -129,5 +144,35 @@ private struct PersonHeader: View {
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 4)
+    }
+}
+
+/// The site a saved run analyzed. It comes from the run, never the connection
+/// form. Long origins are truncated in the middle so the scheme and port stay
+/// visible; the tooltip holds the full value.
+struct RunSourceLabel: View {
+    let source: SavedRun.Source
+
+    var body: some View {
+        Text(source.label)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(source.help)
+    }
+}
+
+extension SavedRun.Source {
+    /// The full source and, for a legacy record, what was not saved.
+    var help: String {
+        switch self {
+        case .origin:
+            return label
+        case .host:
+            return "\(label) (saved without its scheme and port)"
+        case .unknown:
+            return "This analysis was saved without its site."
+        }
     }
 }

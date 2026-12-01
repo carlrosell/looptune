@@ -96,13 +96,44 @@ public struct TuningPipeline: Sendable {
         case noProfile
         case noGlucose
         case invalidAnalysisWindow
+        /// Usable evidence was below `minimum`. Both are five-minute intervals;
+        /// `actual` counts only complete intervals, so it is below `minimum`.
         case insufficientUsableData(minimum: Int, actual: Int)
         case invalidInput(String)
+        /// Nightscout holds more `collection` records between `start` and
+        /// `end` than the range queries could retrieve (ADR 0005).
+        case incompleteRecords(collection: String, start: Date, end: Date)
+        /// The profile history does not reach the settings active at
+        /// `requiredFrom`, the earliest instant replay reads (ADR 0005).
+        case incompleteProfileHistory(requiredFrom: Date)
+        /// The carb entry logged at `date` has an absorption time above
+        /// `CarbRecord.maximumAbsorptionTime` (ADR 0008). `timeZone` is the
+        /// profile's, so the entry can be named as the user logged it.
+        case unsupportedCarbAbsorption(date: Date, grams: Double, absorptionTime: TimeInterval, timeZone: TimeZone)
     }
 
-    /// One hour of five-minute intervals: the smallest evidence set allowed to
-    /// produce a user-facing recommendation.
-    public static let minimumUsableSamples = 12
+    /// One hour of CGM evidence: the smallest evidence set allowed to produce
+    /// a user-facing recommendation.
+    public static let minimumEvidenceDuration: TimeInterval = 3600
+    /// `minimumEvidenceDuration` in five-minute intervals, the unit of every
+    /// evidence count. The check itself compares durations, not readings or
+    /// rounded counts.
+    public static let minimumUsableSamples = Int(minimumEvidenceDuration / DeviationSample.standardDuration)
+
+    /// Records requested by one entries or treatments query.
+    static let recordPageSize = 1500
+    /// A response at least this long may have been cut off by a server or
+    /// proxy cap below the requested count; API v3 and common proxies cap at
+    /// 1,000. Such a response is treated like a full one.
+    static let possiblyCappedCount = 1000
+    /// Queries allowed to retrieve one collection for one day bucket.
+    static let maximumQueriesPerDay = 64
+    /// Profile documents requested first, doubled until the history covers
+    /// the earliest replay input, up to `maximumProfileCount`.
+    static let initialProfileCount = 100
+    static let maximumProfileCount = 3200
+    /// What Nightscout returns when a request's `count` is dropped.
+    static let defaultProfileCount = 10
 
     /// Run tuning against already-assembled inputs (offline path).
     ///
@@ -124,14 +155,26 @@ public struct TuningPipeline: Sendable {
 
         let options = CategorizerOptions(categorizeUAMAsBasal: configuration.categorizeUAMAsBasal)
         let days = max(1, Int(ceil(inputs.analysisEnd.timeIntervalSince(inputs.analysisStart) / 86_400)))
-        let fullWindow = DateInterval(start: inputs.analysisStart, end: inputs.analysisEnd)
-        let hasTherapyChangeInsideWindow = ChainedTuner.profileSegments(
-            for: fullWindow,
+        // A therapy change inside the window, or among the retained inputs
+        // before it, needs the chained tuner's activation-aware replay. The
+        // single-replay path below applies one profile to every input.
+        let replayWindow = DateInterval(
+            start: inputs.analysisStart.addingTimeInterval(-ReplayEngine.inputLookback),
+            end: inputs.analysisEnd
+        )
+        let hasTherapyChangeInReplay = HistoricalReplay.profileSegments(
+            for: replayWindow,
             history: chainInputs.profileHistory
         ).count > 1
 
-        if days > 1 || hasTherapyChangeInsideWindow {
-            let result = try ChainedTuner(options: options, scope: configuration.scope, blocks: configuration.scheduleBlocks).run(inputs: chainInputs)
+        if days > 1 || hasTherapyChangeInReplay {
+            let result = try ChainedTuner(
+                options: options,
+                scope: configuration.scope,
+                blocks: configuration.scheduleBlocks
+            ).run(inputs: chainInputs)
+            // Every tuned segment already holds `minimumEvidenceDuration`, so
+            // this rejects only a run in which no segment was tuned.
             guard result.output.totalSamples >= Self.minimumUsableSamples else {
                 throw PipelineError.insufficientUsableData(
                     minimum: Self.minimumUsableSamples,
@@ -158,10 +201,12 @@ public struct TuningPipeline: Sendable {
             analysisEnd: inputs.analysisEnd
         )
         let deviations = inputs.eligibleDeviations(allDeviations)
-        guard deviations.count >= Self.minimumUsableSamples else {
+        let usableEvidence = DeviationSample.fiveMinuteIntervals(of: deviations)
+        let usableDuration = DeviationSample.totalDuration(of: deviations)
+        guard usableDuration >= Self.minimumEvidenceDuration else {
             throw PipelineError.insufficientUsableData(
                 minimum: Self.minimumUsableSamples,
-                actual: deviations.count
+                actual: DeviationSample.completeFiveMinuteIntervals(in: usableDuration)
             )
         }
 
@@ -180,7 +225,7 @@ public struct TuningPipeline: Sendable {
             from: output,
             daysAnalyzed: days,
             profileGlucoseUnit: profile.glucoseUnit,
-            excludedOverrideSamples: allDeviations.count - deviations.count
+            excludedOverrideSamples: DeviationSample.fiveMinuteIntervals(of: allDeviations) - usableEvidence
         )
     }
 
@@ -255,6 +300,16 @@ public struct TuningPipeline: Sendable {
                 && $0.grams.isFinite && $0.grams > 0
                 && $0.absorptionTime.isFinite && $0.absorptionTime > 0
         }) else { throw PipelineError.invalidInput("carbs") }
+        if let unsupported = inputs.carbs
+            .filter({ $0.absorptionTime > CarbRecord.maximumAbsorptionTime })
+            .min(by: { $0.date < $1.date }) {
+            throw PipelineError.unsupportedCarbAbsorption(
+                date: unsupported.date,
+                grams: unsupported.grams,
+                absorptionTime: unsupported.absorptionTime,
+                timeZone: inputs.profile.timeZone
+            )
+        }
         guard inputs.overrides.allSatisfy({ period in
             let validEnd = period.endDate.map {
                 finite($0) && $0 > period.startDate
@@ -285,13 +340,14 @@ public struct TuningPipeline: Sendable {
     }
 
     /// Fetch and run tuning, returning the recommendation together with the
-    /// full diagnostics (ingested-data summaries and before/after deviation).
+    /// full diagnostics (ingested-data summaries and before/after deviation)
+    /// and the origin of the site the data came from.
     public func runWithDiagnostics(
         client: NightscoutClient,
         configuration: TuningConfiguration,
         endingAt end: Date,
         cache: DayCache? = nil
-    ) async throws -> (recommendation: TuningRecommendation, diagnostics: RunDiagnostics, host: String) {
+    ) async throws -> (recommendation: TuningRecommendation, diagnostics: RunDiagnostics, origin: SiteOrigin) {
         let inputs = try await fetchInputs(client: client, configuration: configuration, endingAt: end, cache: cache)
         let configuredInputs = Self.applyingConfiguration(configuration, to: inputs)
         let recommendation = try run(inputs: configuredInputs, configuration: configuration)
@@ -300,7 +356,7 @@ public struct TuningPipeline: Sendable {
             recommendation: recommendation,
             inRange: configuration.inRange
         )
-        return (recommendation, diagnostics, client.baseURL.host ?? "unknown")
+        return (recommendation, diagnostics, client.origin)
     }
 
     /// Fetch once, then tune and diagnose every `TuningScope` concurrently:
@@ -311,7 +367,7 @@ public struct TuningPipeline: Sendable {
         configuration: TuningConfiguration,
         endingAt end: Date,
         cache: DayCache? = nil
-    ) async throws -> (reports: [ScopedRunReport], host: String) {
+    ) async throws -> (reports: [ScopedRunReport], origin: SiteOrigin) {
         let inputs = try await fetchInputs(client: client, configuration: configuration, endingAt: end, cache: cache)
         let configuredInputs = Self.applyingConfiguration(configuration, to: inputs)
         let reports = try await withThrowingTaskGroup(of: ScopedRunReport.self) { group in
@@ -332,7 +388,7 @@ public struct TuningPipeline: Sendable {
             for try await report in group { collected.append(report) }
             return TuningScope.allCases.compactMap { scope in collected.first { $0.scope == scope } }
         }
-        return (reports, client.baseURL.host ?? "unknown")
+        return (reports, client.origin)
     }
 
     private static func applyingConfiguration(
@@ -350,11 +406,15 @@ public struct TuningPipeline: Sendable {
 
     /// Fetch and assemble inputs from Nightscout, day-bucket by day-bucket.
     ///
-    /// The window is tiled with UTC day buckets (plus one lead-in day so doses
-    /// within the insulin tail before the window are present, and a trailing
-    /// margin covering the carb-ratio timeline). With a `cache`, each finished
-    /// bucket is served from disk when available and stored after fetching;
-    /// the current (unfinished) day is always fetched live and never stored.
+    /// The window is tiled with UTC day buckets (plus a lead-in covering the
+    /// replay lookback, and a trailing margin covering the carb-ratio
+    /// timeline). With a `cache`, each finished bucket is served from disk
+    /// when available and stored after fetching; the current (unfinished)
+    /// day is always fetched live and never stored.
+    ///
+    /// Every record in each bucket and the profile active at the earliest
+    /// replay input are retrieved, or the fetch throws `incompleteRecords` or
+    /// `incompleteProfileHistory` (ADR 0005).
     public func fetchInputs(
         client: NightscoutClient,
         configuration: TuningConfiguration,
@@ -362,11 +422,12 @@ public struct TuningPipeline: Sendable {
         cache: DayCache? = nil
     ) async throws -> TuningInputs {
         let analysisStart = end.addingTimeInterval(-Double(configuration.days) * 86_400)
+        let earliestReplayInput = analysisStart.addingTimeInterval(-ReplayEngine.inputLookback)
 
         // Profile history: always fetched fresh. Loop uploads a new document on
         // every settings change, so the history lets each day replay against
         // the settings that were actually active then.
-        let profileDocs = try await client.fetchProfiles(count: 100)
+        let profileDocs = try await Self.fetchProfiles(client: client, coveringFrom: earliestReplayInput)
         guard !profileDocs.isEmpty else { throw PipelineError.noProfile }
         let history = try ProfileIngest.makeHistory(from: profileDocs)
         var profile = history.current
@@ -374,29 +435,50 @@ public struct TuningPipeline: Sendable {
 
         cache?.pruneExpired()
 
-        // One lead-in day covers the 18h treatment lookback and the 30-min
-        // glucose delta lead; 6h trailing margin covers carb-ratio coverage.
-        let fetchStart = analysisStart.addingTimeInterval(-DayCache.dayLength)
+        // One lead-in day covers `ReplayEngine.inputLookback` (23h45m of
+        // doses), the 15h45m carb and glucose lookback, and the 30-min glucose
+        // delta lead; 6h trailing margin covers carb-ratio coverage.
+        let fetchStart = analysisStart.addingTimeInterval(-max(DayCache.dayLength, ReplayEngine.inputLookback))
         let fetchEnd = end.addingTimeInterval(6 * 3600)
         let buckets = DayCache.utcDayBuckets(covering: fetchStart, to: fetchEnd)
-        let host = client.baseURL.host ?? "unknown"
 
         var entries: [NSEntry] = []
         var treatments: [NSTreatment] = []
         for bucket in buckets {
-            if let cache, let cached = cache.load(host: host, dayKey: bucket.key) {
+            // Days cached before completeness was recorded may be truncated.
+            if let cache, let cached = cache.load(origin: client.origin, dayKey: bucket.key), cached.isComplete {
                 entries += cached.entries
                 treatments += cached.treatments
                 continue
             }
-            let dayEntries = try await client.fetchEntries(from: bucket.interval.start, to: bucket.interval.end, count: 1500)
-            let dayTreatments = try await client.fetchTreatments(from: bucket.interval.start, to: bucket.interval.end, count: 1500)
+            let dayEntries = try await Self.fetchAll(
+                collection: "entries",
+                in: bucket.interval,
+                stepsPerSecond: NightscoutClient.entriesRangeStepsPerSecond,
+                key: Self.entryKey
+            ) { start, end, count in
+                try await client.fetchEntries(from: start, to: end, count: count)
+            }
+            let dayTreatments = try await Self.fetchAll(
+                collection: "treatments",
+                in: bucket.interval,
+                stepsPerSecond: NightscoutClient.treatmentsRangeStepsPerSecond,
+                key: Self.treatmentKey
+            ) { start, end, count in
+                try await client.fetchTreatments(from: start, to: end, count: count)
+            }
             entries += dayEntries
             treatments += dayTreatments
             if let cache, cache.shouldStore(dayEnd: bucket.interval.end) {
                 cache.store(
-                    CachedDay(day: bucket.key, fetchedAt: Date(), entries: dayEntries, treatments: dayTreatments),
-                    host: host
+                    CachedDay(
+                        day: bucket.key,
+                        fetchedAt: Date(),
+                        entries: dayEntries,
+                        treatments: dayTreatments,
+                        isComplete: true
+                    ),
+                    origin: client.origin
                 )
             }
         }
@@ -416,32 +498,184 @@ public struct TuningPipeline: Sendable {
         )
     }
 
+    /// Profile documents, newest first, reaching back to the one active at
+    /// `boundary` when the site has it. The endpoint accepts only `count` and
+    /// returns the newest documents by `startDate`, so a full response is
+    /// requested again with a larger count until it covers `boundary` or
+    /// comes back short, which means the site has no older documents.
+    static func fetchProfiles(
+        client: NightscoutClient,
+        coveringFrom boundary: Date
+    ) async throws -> [NSProfileDocument] {
+        var count = initialProfileCount
+        while true {
+            let documents = try await client.fetchProfiles(count: count)
+            if covers(documents, boundary) {
+                return documents
+            }
+            if documents.count < count {
+                guard try await isWholeProfileHistory(documents, client: client) else {
+                    throw PipelineError.incompleteProfileHistory(requiredFrom: boundary)
+                }
+                return documents
+            }
+            guard count < maximumProfileCount else {
+                throw PipelineError.incompleteProfileHistory(requiredFrom: boundary)
+            }
+            count = min(count * 2, maximumProfileCount)
+        }
+    }
+
+    /// Whether a response shorter than requested is the site's whole profile
+    /// history. A server that drops `count` returns Nightscout's default of
+    /// 10, and a capped one returns its cap, so neither length proves the
+    /// history ends there. Ten documents are accepted once a smaller request
+    /// shows that `count` is honored.
+    static func isWholeProfileHistory(
+        _ documents: [NSProfileDocument],
+        client: NightscoutClient
+    ) async throws -> Bool {
+        if documents.count >= possiblyCappedCount {
+            return false
+        }
+        if documents.count == defaultProfileCount {
+            return try await client.fetchProfiles(count: 1).count < defaultProfileCount
+        }
+        return true
+    }
+
+    /// Whether a full profile response shows the settings active at
+    /// `boundary`. Documents sharing the oldest returned start date may have
+    /// been cut off at the limit, so only a newer one at or before `boundary`
+    /// proves it.
+    static func covers(_ documents: [NSProfileDocument], _ boundary: Date) -> Bool {
+        let starts = documents.compactMap(\.startDate)
+        guard let oldest = starts.min() else { return false }
+        return starts.contains { $0 > oldest && $0 <= boundary }
+    }
+
+    /// Every record in `interval` from a range query capped at `pageSize`.
+    /// A response that fills the page, or holds at least `possiblyCapped`
+    /// records, may be truncated, so its range is split in two and both
+    /// halves are queried again, newer half first. The halves share their
+    /// inclusive midpoint, and records returned twice are dropped by `key`. This relies only on the range filter and `count`, not on
+    /// which matches the server returns first. Bounds lie on the filter's
+    /// `stepsPerSecond` grid; a full range that cannot be split, or running
+    /// out of queries, throws `incompleteRecords`.
+    static func fetchAll<Record>(
+        collection: String,
+        in interval: DateInterval,
+        stepsPerSecond: Double,
+        pageSize: Int = recordPageSize,
+        possiblyCapped: Int = possiblyCappedCount,
+        maximumQueries: Int = maximumQueriesPerDay,
+        key: (Record) -> String,
+        fetch: (Date, Date, Int) async throws -> [Record]
+    ) async throws -> [Record] {
+        func date(_ step: Int64) -> Date {
+            Date(timeIntervalSince1970: Double(step) / stepsPerSecond)
+        }
+        var pending = [(
+            low: Int64((interval.start.timeIntervalSince1970 * stepsPerSecond).rounded(.down)),
+            high: Int64((interval.end.timeIntervalSince1970 * stepsPerSecond).rounded(.up))
+        )]
+        var pages: [[Record]] = []
+        var queries = 0
+        while let range = pending.popLast() {
+            guard queries < maximumQueries else {
+                throw PipelineError.incompleteRecords(collection: collection, start: interval.start, end: interval.end)
+            }
+            queries += 1
+            let page = try await fetch(date(range.low), date(range.high), pageSize)
+            guard page.count >= min(pageSize, possiblyCapped) else {
+                pages.append(page)
+                continue
+            }
+            guard range.high - range.low >= 2 else {
+                throw PipelineError.incompleteRecords(
+                    collection: collection,
+                    start: date(range.low),
+                    end: date(range.high)
+                )
+            }
+            let middle = range.low + (range.high - range.low) / 2
+            pending.append((range.low, middle))
+            pending.append((middle, range.high))
+        }
+        guard pages.count > 1 else { return pages.first ?? [] }
+        return dedupe(pages.flatMap { $0 }, key: key)
+    }
+
     /// Nightscout range queries are inclusive at both ends, so a document with
     /// a timestamp exactly on a bucket boundary appears in two buckets. Drop
     /// exact duplicates before ingestion (boluses would otherwise double).
     static func dedupeAcrossBuckets(_ treatments: [NSTreatment]) -> [NSTreatment] {
+        dedupe(treatments, key: treatmentKey)
+    }
+
+    static func dedupe<Record>(_ records: [Record], key: (Record) -> String) -> [Record] {
         var seen = Set<String>()
-        var result: [NSTreatment] = []
-        for treatment in treatments {
-            let key: String
-            if let syncIdentifier = treatment.syncIdentifier, !syncIdentifier.isEmpty {
-                key = "sync:\(syncIdentifier)"
-            } else if let identifier = treatment.identifier, !identifier.isEmpty {
-                key = "id:\(identifier)"
-            } else {
-                // Some Nightscout versions omit stable IDs. In that case use
-                // every decoded field, not a medically incomplete subset:
-                // `amount`, `absolute`, override scale/range, and insulin type
-                // can all distinguish treatments that share a timestamp.
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                let data = (try? encoder.encode(treatment)) ?? Data()
-                key = "document:\(data.base64EncodedString())"
-            }
-            if seen.insert(key).inserted {
-                result.append(treatment)
-            }
+        return records.filter { seen.insert(key($0)).inserted }
+    }
+
+    static func treatmentKey(_ treatment: NSTreatment) -> String {
+        if let syncIdentifier = treatment.syncIdentifier, !syncIdentifier.isEmpty {
+            return "sync:\(syncIdentifier)"
         }
-        return result
+        if let identifier = treatment.identifier, !identifier.isEmpty {
+            return "id:\(identifier)"
+        }
+        // Some Nightscout versions omit stable IDs. In that case use every
+        // decoded field, not a medically incomplete subset: `amount`,
+        // `absolute`, override scale/range, and insulin type can all
+        // distinguish treatments that share a timestamp.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = (try? encoder.encode(treatment)) ?? Data()
+        return "document:\(data.base64EncodedString())"
+    }
+
+    /// Entries carry no stable ID, so every decoded field is the key.
+    static func entryKey(_ entry: NSEntry) -> String {
+        [
+            String(entry.date.timeIntervalSince1970.bitPattern),
+            String(entry.sgv.bitPattern),
+            String(reflecting: entry.type),
+            String(reflecting: entry.device),
+        ].joined(separator: "|")
+    }
+}
+
+extension TuningPipeline.PipelineError: LocalizedError {
+    /// A message for errors the user can fix in their own records. Other
+    /// cases return `nil` and keep their default rendering.
+    public var errorDescription: String? {
+        switch self {
+        case let .unsupportedCarbAbsorption(date, grams, absorptionTime, timeZone):
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = timeZone
+            formatter.dateFormat = "yyyy-MM-dd HH:mm"
+            let limit = Self.hoursAndMinutes(CarbRecord.maximumAbsorptionTime)
+            return "The \(Self.grams(grams)) g carb entry at \(formatter.string(from: date)) "
+                + "(\(timeZone.identifier)) has an absorption time of \(Self.hoursAndMinutes(absorptionTime)); "
+                + "LoopTune supports at most \(limit). Edit that entry's absorption time to \(limit) "
+                + "or less in Loop or Nightscout, or choose an analysis window that starts at least "
+                + "two days after it. No recommendation was made."
+        default:
+            return nil
+        }
+    }
+
+    private static func grams(_ value: Double) -> String {
+        value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value)
+    }
+
+    /// Rounds up to the minute so a value just above the limit never reads
+    /// as equal to it.
+    private static func hoursAndMinutes(_ interval: TimeInterval) -> String {
+        let minutes = Int((interval / 60).rounded(.up))
+        let hours = minutes / 60, remainder = minutes % 60
+        return remainder == 0 ? "\(hours) h" : "\(hours) h \(remainder) min"
     }
 }

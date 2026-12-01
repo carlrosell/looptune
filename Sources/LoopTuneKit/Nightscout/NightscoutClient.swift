@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Abstraction over the network so the client can be exercised with stubbed
 /// responses in tests.
@@ -7,6 +8,13 @@ public protocol NightscoutTransport: Sendable {
 }
 
 /// Default transport backed by `URLSession`.
+///
+/// Every hop must satisfy the transport policy: HTTPS, or plain HTTP to a
+/// loopback host. Redirects are followed only within the origin of the
+/// original request; any other redirect is refused before the new request is
+/// sent, so credentials never reach another site, and the call fails with
+/// `NightscoutError.disallowedRedirect`. Certificate validation is the
+/// session's default. See ADR 0006.
 public struct URLSessionTransport: NightscoutTransport {
     private let session: URLSession
     public init(session: URLSession = .shared) {
@@ -14,7 +22,16 @@ public struct URLSessionTransport: NightscoutTransport {
     }
 
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        guard let url = request.url,
+              let origin = SiteOrigin(url: url),
+              TransportPolicy.permits(url) else {
+            throw NightscoutError.invalidURL
+        }
+        let redirects = RedirectGuard(origin: origin)
+        let (data, response) = try await session.data(for: request, delegate: redirects)
+        guard !redirects.rejected else {
+            throw NightscoutError.disallowedRedirect
+        }
         guard let http = response as? HTTPURLResponse else {
             throw NightscoutError.invalidResponse
         }
@@ -22,9 +39,40 @@ public struct URLSessionTransport: NightscoutTransport {
     }
 }
 
+/// Per-task delegate that applies `TransportPolicy.permitsRedirect` to each
+/// redirect. Refusing a redirect makes the session return the redirect
+/// response itself, so the refusal is recorded for the transport to report.
+private final class RedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
+    private let origin: SiteOrigin
+    private let refused = OSAllocatedUnfairLock(initialState: false)
+
+    init(origin: SiteOrigin) {
+        self.origin = origin
+    }
+
+    var rejected: Bool {
+        refused.withLock { $0 }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        guard let url = request.url, TransportPolicy.permitsRedirect(to: url, from: origin) else {
+            refused.withLock { $0 = true }
+            return nil
+        }
+        return request
+    }
+}
+
 public enum NightscoutError: Error, Equatable {
     case invalidURL
     case invalidResponse
+    /// A redirect left the request's origin or the transport policy.
+    case disallowedRedirect
     case unauthorized
     case httpStatus(Int)
     case decoding(String)
@@ -38,6 +86,8 @@ extension NightscoutError: LocalizedError {
             return "Invalid Nightscout URL. Use HTTPS (plain HTTP is allowed only for localhost)."
         case .invalidResponse:
             return "Nightscout returned a non-HTTP response."
+        case .disallowedRedirect:
+            return "Nightscout redirected to a different scheme, host, or port, so the request was stopped. Enter the site's final address."
         case .unauthorized:
             return "Nightscout rejected the supplied credentials."
         case .httpStatus(let code):
@@ -53,55 +103,44 @@ extension NightscoutError: LocalizedError {
 /// A read-only client for a Nightscout site.
 public struct NightscoutClient: Sendable {
     public let baseURL: URL
+    /// The site identity used to keep data from different sites apart.
+    public let origin: SiteOrigin
     public let credentials: NightscoutCredentials
     private let transport: NightscoutTransport
 
-    /// Normalize a user-entered URL down to scheme + host (+ port), stripping any
-    /// pasted path/query (users routinely paste `.../api/v1/...` or `?token=`).
+    /// Reduce a user-entered URL to its canonical origin URL: scheme, host,
+    /// and a non-default port. Pasted paths and queries (users routinely paste
+    /// `.../api/v1/...` or `?token=`) and URL user information are removed, so
+    /// no request carries them. Credentials travel only in `credentials`.
     public init(rawURLString: String, credentials: NightscoutCredentials = .none, transport: NightscoutTransport = URLSessionTransport()) throws {
-        guard let normalized = Self.normalizeBaseURL(rawURLString) else {
+        guard let origin = Self.normalizedOrigin(rawURLString) else {
             throw NightscoutError.invalidURL
         }
-        self.baseURL = normalized
+        self.baseURL = origin.url
+        self.origin = origin
         self.credentials = credentials
         self.transport = transport
     }
 
     public init(baseURL: URL, credentials: NightscoutCredentials = .none, transport: NightscoutTransport = URLSessionTransport()) throws {
-        guard let normalized = Self.normalizeBaseURL(baseURL.absoluteString) else {
-            throw NightscoutError.invalidURL
+        try self.init(rawURLString: baseURL.absoluteString, credentials: credentials, transport: transport)
+    }
+
+    /// The origin of a user-entered URL, if the transport policy permits it.
+    /// The policy is checked on the host as entered, because canonicalizing
+    /// can turn a spelling the loopback rule rejects, such as `[::0.0.0.1]`,
+    /// into one it accepts.
+    static func normalizedOrigin(_ raw: String) -> SiteOrigin? {
+        guard let entered = SiteOrigin.url(fromUserInput: raw),
+              TransportPolicy.permitsSite(entered),
+              let origin = SiteOrigin(url: entered) else {
+            return nil
         }
-        self.baseURL = normalized
-        self.credentials = credentials
-        self.transport = transport
+        return origin
     }
 
     static func normalizeBaseURL(_ raw: String) -> URL? {
-        var string = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !string.isEmpty else { return nil }
-        if !string.contains("://") {
-            string = "https://" + string
-        }
-        guard var components = URLComponents(string: string), let host = components.host, !host.isEmpty else {
-            return nil
-        }
-        let scheme = components.scheme?.lowercased() ?? "https"
-        guard scheme == "https" || (scheme == "http" && Self.isLoopback(host)) else {
-            return nil
-        }
-        components.scheme = scheme
-        components.path = ""
-        components.query = nil
-        components.fragment = nil
-        if components.scheme == nil { components.scheme = "https" }
-        return components.url
-    }
-
-    private static func isLoopback(_ host: String) -> Bool {
-        let normalized = host.lowercased()
-        return normalized == "localhost"
-            || normalized == "::1"
-            || normalized.hasPrefix("127.")
+        normalizedOrigin(raw)?.url
     }
 
     // MARK: - Request building
@@ -180,11 +219,17 @@ public struct NightscoutClient: Sendable {
         try await fetch(NSStatus.self, path: "/api/v1/status.json", queryItems: [])
     }
 
+    /// Steps per second the entry range filter can express (milliseconds).
+    static let entriesRangeStepsPerSecond: Double = 1000
+    /// Steps per second the treatment range filter can express: `iso(_:)`
+    /// formats whole seconds.
+    static let treatmentsRangeStepsPerSecond: Double = 1
+
     /// CGM entries in `[start, end]`. `date` is UTC epoch milliseconds.
     public func fetchEntries(from start: Date, to end: Date, count: Int = 1500) async throws -> [NSEntry] {
         let items = [
-            URLQueryItem(name: "find[date][$gte]", value: String(Int(start.timeIntervalSince1970 * 1000))),
-            URLQueryItem(name: "find[date][$lte]", value: String(Int(end.timeIntervalSince1970 * 1000))),
+            URLQueryItem(name: "find[date][$gte]", value: Self.epochMilliseconds(start)),
+            URLQueryItem(name: "find[date][$lte]", value: Self.epochMilliseconds(end)),
             URLQueryItem(name: "count", value: String(count)),
         ]
         return try await fetchArray(NSEntry.self, path: "/api/v1/entries/sgv.json", queryItems: items)
@@ -215,5 +260,11 @@ public struct NightscoutClient: Sendable {
 
     static func iso(_ date: Date) -> String {
         isoFormatter.string(from: date)
+    }
+
+    /// Rounded rather than truncated, so a bound computed on the millisecond
+    /// grid is not moved one step down by floating-point error.
+    static func epochMilliseconds(_ date: Date) -> String {
+        String(Int((date.timeIntervalSince1970 * 1000).rounded()))
     }
 }

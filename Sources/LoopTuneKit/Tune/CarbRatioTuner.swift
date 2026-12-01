@@ -127,10 +127,27 @@ public struct CarbRatioTuner: Sendable {
     /// oref0's safety cap (0.7×–1.2× pump, inside Loop's absolute bounds) and
     /// 20% step from the current ratio.
     func stepped(fullNewCR: Double, currentCR: Double, pumpCR: Double) -> Double {
-        let minCR = max(absoluteMinCR, pumpCR * caps.autotuneMin)
-        let maxCR = min(absoluteMaxCR, pumpCR * caps.autotuneMax)
+        let (minCR, maxCR) = limits(pumpCR: pumpCR)
         let cappedFull = TuningMath.clamp(fullNewCR, minCR, maxCR)
         let newCR = (1 - caps.stepFraction) * currentCR + caps.stepFraction * cappedFull
         return (TuningMath.clamp(newCR, minCR, maxCR) * 1000).rounded() / 1000
+    }
+
+    /// Without usable evidence the current value carries forward. It may come
+    /// from a historical profile outside the limits anchored to the pump, so
+    /// cap it like a tuned value. An unusable current value falls back to the
+    /// pump baseline.
+    func untunedValue(currentCR: Double, pumpCR: Double) -> Double {
+        guard pumpCR.isFinite, pumpCR > 0 else {
+            // Without a usable pump baseline there is no relative limit to apply.
+            return currentCR
+        }
+        let (minCR, maxCR) = limits(pumpCR: pumpCR)
+        let value = currentCR.isFinite && currentCR > 0 ? currentCR : pumpCR
+        return TuningMath.clamp(value, minCR, maxCR)
+    }
+
+    private func limits(pumpCR: Double) -> (lower: Double, upper: Double) {
+        (max(absoluteMinCR, pumpCR * caps.autotuneMin), min(absoluteMaxCR, pumpCR * caps.autotuneMax))
     }
 }
